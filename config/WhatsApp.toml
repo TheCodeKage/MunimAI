@@ -1,0 +1,36 @@
+[whatsapp]
+# Directory where downloaded WhatsApp voice notes are stored (created automatically)
+audio_dir = "data/audio"
+
+# WPP_Whatsapp session & browser settings
+session_name = "munim-ai"
+token_dir = "data/whatsapp_tokens"
+headless = false                     # set true after initial QR login
+log_qr = true
+browser = "chromium"                 # chromium | firefox | webkit
+channel = "chrome"                   # set "" to use bundled Playwright browser
+wait_for_login = true
+
+# Self voice-note filtering & safety limits
+max_audio_bytes = 26214400           # 25 MiB
+include_audio_files = false          # true to also capture type="audio" attachments
+self_chat_ids = []                   # optional overrides, e.g. ["919876543210@c.us"]
+deduplicate_messages = true
+max_seen_messages = 2048
+
+# Self-chat confirmations & outbound contact messaging
+confirmation_mode = "poll"           # "poll" (with automatic text fallback) | "text"
+confirmation_timeout_seconds = 300.0 # 0 disables expiry
+allow_group_messages = false         # safety guard for send_message()
+allow_broadcast_messages = false
+
+# Optional standalone webhook adapter settings (not required when used in-process by api/)
+webhook_url = "http://127.0.0.1:8000/api/v1/voice-notes"
+webhook_method = "POST"              # POST | PUT | PATCH
+webhook_timeout_seconds = 30.0
+webhook_max_retries = 3
+webhook_retry_backoff_seconds = 1.0
+
+[whatsapp.webhook_headers]
+# Optional static headers for the standalone webhook adapter
+# Authorization = "Bearer <token>"

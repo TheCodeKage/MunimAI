@@ -1,0 +1,56 @@
+[project]
+name = "api"
+version = "0.1.0"
+description = "FastAPI orchestration wrapper for MunimAI connecting WhatsApp, STT, LangGraph agent, and SQLite ledger."
+readme = "README.md"
+authors = [
+    { name = "Naman Agrawal", email = "nam.agr96@gmail.com" },
+]
+requires-python = ">=3.13"
+dependencies = [
+    "agent[gemini]",
+    "fastapi>=0.115.0",
+    "faster-whisper>=1.1.0",
+    "langgraph-checkpoint-sqlite>=2.0.0",
+    "phonenumbers>=8.13.0",
+    "pydantic-settings>=2.7.0",
+    "python-multipart>=0.0.20",
+    "rapidfuzz>=3.10.0",
+    "sqlalchemy>=2.0.0",
+    "stt",
+    "uvicorn[standard]>=0.34.0",
+    "whatsapp",
+]
+
+[project.scripts]
+munim-api = "api.__main__:main"
+
+[tool.uv.sources]
+agent = { workspace = true }
+stt = { workspace = true }
+whatsapp = { workspace = true }
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.0,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "api"
+module-root = "src"
+source-exclude = ["tests/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "e2e: full-stack end-to-end tests using real faster-whisper audio clips and SQLite persistence",
+    "live_llm: end-to-end tests calling the live Gemini LLM configured in config/agent.toml",
+]

@@ -1,0 +1,37 @@
+# Centralized configuration for the MunimAI STT library.
+# Compatible with `stt.STTConfig.from_toml("config/stt.toml")`.
+
+[stt]
+default_language = "auto"
+prefer_roman_output = true
+
+[stt.preprocessing]
+target_sample_rate = 16000
+convert_to_mono = true
+normalize_audio = true
+target_peak = 0.9
+trim_silence = false
+silence_threshold = 0.015
+silence_padding_ms = 100
+max_file_size_bytes = 26214400
+max_duration_seconds = 300.0
+min_duration_seconds = 0.0
+
+[stt.postprocessing]
+romanize_devanagari = true
+strip_non_roman_diacritics = true
+normalize_whitespace = true
+normalize_punctuation = true
+default_confidence = 0.0
+min_confidence = 0.6
+extra_hinglish_markers = []
+
+[stt.provider]
+# Provider-specific options (swap `type` to plug in another registered STT provider)
+type = "faster_whisper"
+model_size = "small"
+device = "cpu"
+compute_type = "int8"
+local_files_only = false
+include_timestamps = true
+domain_prompt = "रमेश के नाम पे पांच सौ रुपये उधार चढ़ा दो। सुरेश ने दो सौ रुपये दे दिए। अमित का अब तक का हिसाब कर दो। वर्मा के कितने पैसे बचे हैं। Add 250 rupees to Priya's tab."

@@ -1,0 +1,42 @@
+[project]
+name = "stt"
+version = "0.1.0"
+description = "Provider-agnostic Speech-to-Text library for Hindi, English, and Hinglish returning Roman-script transcripts with confidence scores."
+readme = "README.md"
+authors = [
+    { name = "Naman Agrawal", email = "nam.agr96@gmail.com" },
+]
+requires-python = ">=3.12"
+keywords = ["stt", "speech-to-text", "hinglish", "hindi", "romanization", "asr"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "faster-whisper>=1.1.0",
+    "pytest>=8.0.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.8.0,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "stt"
+module-root = "src"
+source-exclude = ["tests/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+markers = [
+    "real_audio: tests that use actual recorded audio fixtures",
+    "e2e: end-to-end tests running local faster-whisper inference",
+]

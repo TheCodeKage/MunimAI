@@ -1,0 +1,30 @@
+# Secrets & local environment
+.env
+**/.env
+!.env.example
+
+# Python / uv / test / lint caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# IDE files
+.idea/
+.vscode/
+
+# Runtime data & local voice recordings (SQLite DBs, logs, WhatsApp tokens, audio)
+data/audio/*
+!data/audio/.gitkeep
+stt/tests/fixtures/*.ogg
+data/whatsapp_tokens/
+tokens/
+data/logs/
+*.log
+data/*.db
+data/*.db-shm
+data/*.db-wal
+*.sqlite3

@@ -1,0 +1,36 @@
+# Shared MunimAI application settings.
+# Component-specific configs live in config/WhatsApp.toml, config/stt.toml, config/agent.toml.
+
+[app]
+name = "MunimAI"
+currency = "INR"
+currency_symbol = "₹"
+# Preferred response language: "auto" (match spoken English/Hinglish), "en", or "hinglish"
+language = "auto"
+# Outgoing customer reminder language: "auto" (match reply language), "en", or "hinglish"
+reminder_language = "auto"
+# Default ISO-3166 region used by libphonenumber when a local number omits country code
+default_phone_region = "IN"
+
+[server]
+host = "127.0.0.1"
+port = 8000
+
+[database]
+path = "data/assistant.db"
+checkpoint_path = "data/checkpoints.db"
+fuzzy_min_similarity = 0.45
+fuzzy_max_candidates = 5
+
+[whatsapp]
+# Set to false for headless HTTP-only development/testing without launching Chrome
+enabled = true
+
+[logging]
+level = "INFO"
+log_file = "data/logs/munim.log"
+max_bytes = 5242880
+backup_count = 3
+agent_level = "INFO"
+stt_level = "INFO"
+whatsapp_level = "INFO"
