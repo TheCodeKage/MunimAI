@@ -129,9 +129,12 @@ class FakeWhatsAppClient:
         *,
         thread_id: str | None = None,
         quoted_message_id: str | None = None,
+        multi_select: bool = False,
         **_: Any,
     ) -> PendingConfirmation:
-        opts = tuple(options or ())
+        from whatsapp.confirmations import normalize_options
+
+        opts = normalize_options(options)
         msg_id = f"true_self@c.us_POLL{len(self.confirmations_sent) + 1}"
         self.confirmations_sent.append(
             {
@@ -140,6 +143,7 @@ class FakeWhatsAppClient:
                 "thread_id": thread_id,
                 "quoted_message_id": quoted_message_id,
                 "message_id": msg_id,
+                "multi_select": multi_select,
             }
         )
         return PendingConfirmation(
@@ -151,6 +155,7 @@ class FakeWhatsAppClient:
             created_at=0.0,
             thread_id=thread_id,
             message_id=msg_id,
+            multi_select=multi_select,
         )
 
     def cancel_confirmations_for_thread(self, thread_id: str) -> int:

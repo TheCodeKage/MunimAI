@@ -14,6 +14,7 @@ class ConfirmationOptionDTO(BaseModel):
     id: str
     label: str
     cancels: bool = False
+    submits: bool = False
 
 
 class TurnOutcomeDTO(BaseModel):
@@ -36,6 +37,7 @@ class TurnOutcomeDTO(BaseModel):
     intent: str | None = None
     sensitivity: str | None = None
     options: list[ConfirmationOptionDTO] = Field(default_factory=list)
+    multi_select: bool = False
     proposed_new_user_name: str | None = None
     data: Any = None
 
@@ -58,6 +60,7 @@ class VoiceNotePathRequest(BaseModel):
 class ConfirmationSubmitRequest(BaseModel):
     approved: bool = True
     selected_option_id: str | None = None
+    selected_option_ids: list[str] | None = None
     selected_user_id: str | None = None
     corrected_entities: dict[str, Any] | None = None
     phone_number: str | None = Field(

@@ -112,6 +112,7 @@ async def submit_confirmation(
             thread_id=thread_id,
             approved=payload.approved,
             selected_option_id=payload.selected_option_id,
+            selected_option_ids=payload.selected_option_ids,
             selected_user_id=payload.selected_user_id,
             corrected_entities=payload.corrected_entities,
             phone_number=payload.phone_number,

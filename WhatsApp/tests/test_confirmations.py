@@ -193,3 +193,183 @@ async def test_confirmation_manager_wait_resolves_concurrently() -> None:
     assert result.approved is True
     assert result.selected_option_id == "confirm"
     assert result.thread_id == "t_remind"
+
+
+def test_multi_select_poll_toggle_uncheck_confirm_and_cancel() -> None:
+    mgr = ConfirmationManager()
+    options = (
+        ConfirmOption("c0", "Amit Sharma (+919800010001)"),
+        ConfirmOption("c1", "Amit Patel (+919800010002)"),
+        ConfirmOption("c2", "Amit Verma (+919800010003)"),
+        ConfirmOption("confirm", "Confirm & Import Selected", submits=True),
+        ConfirmOption("cancel", "Cancel", cancels=True),
+    )
+    pending = mgr.register(
+        prompt="Select contacts to import:",
+        options=options,
+        chat_id="919876543210@c.us",
+        mode="poll",
+        message_id="true_919876543210@c.us_MPOLL1",
+        thread_id="cmd_imp1",
+        multi_select=True,
+    )
+
+    # Tapping Confirm before selecting any item keeps poll open
+    assert (
+        mgr.resolve_from_poll(
+            {
+                "msgId": pending.message_id,
+                "selectedOptions": [None, None, None, {"name": "Confirm & Import Selected", "localId": 3}],
+            }
+        )
+        is None
+    )
+    assert len(mgr.pending) == 1
+
+    # Selecting item 0 and item 2 does not complete until Confirm is selected
+    assert (
+        mgr.resolve_from_poll(
+            {
+                "msgId": pending.message_id,
+                "selectedOptions": [{"name": "Amit Sharma (+919800010001)", "localId": 0}],
+            }
+        )
+        is None
+    )
+    assert mgr.get_multi_selection(pending.confirmation_id) == (0,)
+
+    assert (
+        mgr.resolve_from_poll(
+            {
+                "msgId": pending.message_id,
+                "selectedOptions": [
+                    {"name": "Amit Sharma (+919800010001)", "localId": 0},
+                    {"name": "Amit Patel (+919800010002)", "localId": 1},
+                    {"name": "Amit Verma (+919800010003)", "localId": 2},
+                ],
+            }
+        )
+        is None
+    )
+    assert mgr.get_multi_selection(pending.confirmation_id) == (0, 1, 2)
+
+    # Uncheck item 1, then tap Confirm -> resolves with (c0, c2)
+    resp = mgr.resolve_from_poll(
+        {
+            "msgId": pending.message_id,
+            "selectedOptions": [
+                {"name": "Amit Sharma (+919800010001)", "localId": 0},
+                None,
+                {"name": "Amit Verma (+919800010003)", "localId": 2},
+                {"name": "Confirm & Import Selected", "localId": 3},
+            ],
+        }
+    )
+    assert resp is not None
+    assert resp.approved is True
+    assert resp.source == "poll"
+    assert resp.selected_option_ids == ("c0", "c2")
+    assert resp.selected_indices == (0, 2)
+    assert resp.selected_option_id == "c0"
+    assert mgr.pending == ()
+
+    # Cancelling via poll Cancel option immediately cancels even if items were ticked
+    pending2 = mgr.register(
+        prompt="Select customers to delete:",
+        options=options,
+        chat_id="919876543210@c.us",
+        mode="poll",
+        message_id="true_919876543210@c.us_MPOLL2",
+        thread_id="cmd_del1",
+        multi_select=True,
+    )
+    cancel_resp = mgr.resolve_from_poll(
+        {
+            "msgId": pending2.message_id,
+            "selectedOptions": [
+                {"name": "Amit Sharma (+919800010001)", "localId": 0},
+                None,
+                None,
+                None,
+                {"name": "Cancel", "localId": 4},
+            ],
+        }
+    )
+    assert cancel_resp is not None
+    assert cancel_resp.approved is False
+    assert cancel_resp.selected_option_id == "cancel"
+    assert mgr.pending == ()
+
+
+def test_multi_select_text_confirm_numbers_and_all() -> None:
+    mgr = ConfirmationManager()
+    options = (
+        ConfirmOption("u1", "Amit Sharma"),
+        ConfirmOption("u2", "Amit Patel"),
+        ConfirmOption("u3", "Amit Verma"),
+        ConfirmOption("confirm", "Confirm & Delete Selected", submits=True),
+        ConfirmOption("cancel", "Cancel", cancels=True),
+    )
+
+    # 1. Tick options in poll, then finalize by sending 'done' text message
+    p1 = mgr.register(
+        prompt="Delete which customers?",
+        options=options,
+        chat_id="919876543210@c.us",
+        mode="poll",
+        message_id="true_919876543210@c.us_MP_TXT1",
+        thread_id="t_mp1",
+        multi_select=True,
+    )
+    # Sending 'done' before selecting anything returns None
+    assert mgr.resolve_from_text({"id": "m0", "body": "done"}) is None
+    assert len(mgr.pending) == 1
+
+    mgr.resolve_from_poll(
+        {
+            "msgId": p1.message_id,
+            "selectedOptions": [None, {"name": "Amit Patel", "localId": 1}, {"name": "Amit Verma", "localId": 2}],
+        }
+    )
+    resp1 = mgr.resolve_from_text({"id": "m1", "body": "done"})
+    assert resp1 is not None
+    assert resp1.approved is True
+    assert resp1.source == "text"
+    assert resp1.selected_option_ids == ("u2", "u3")
+    assert mgr.pending == ()
+
+    # 2. Direct comma/space-separated numbers reply
+    p2 = mgr.register(
+        prompt="Delete which customers?",
+        options=options,
+        chat_id="919876543210@c.us",
+        mode="text",
+        message_id="msg_mp2",
+        thread_id="t_mp2",
+        multi_select=True,
+    )
+    text_prompt = format_text_confirmation(p2.prompt, p2.options, multi_select=True)
+    assert "1, 3" in text_prompt
+    resp2 = mgr.resolve_from_text({"id": "m2", "body": "1, 3"})
+    assert resp2 is not None
+    assert resp2.approved is True
+    assert resp2.selected_option_ids == ("u1", "u3")
+
+    # 3. 'all' selects all non-control options
+    mgr.register(
+        prompt="Import which contacts?",
+        options=options,
+        chat_id="919876543210@c.us",
+        mode="text",
+        message_id="msg_mp3",
+        thread_id="t_mp3",
+        multi_select=True,
+    )
+    resp3 = mgr.resolve_from_text({"id": "m3", "body": "all"})
+    assert resp3 is not None
+    assert resp3.approved is True
+    assert resp3.selected_option_ids == ("u1", "u2", "u3")
+
+    # 4. Option validation rejects cancels=True & submits=True together
+    with pytest.raises(ValueError, match="both cancels=True and submits=True"):
+        ConfirmOption("bad", "Bad", cancels=True, submits=True)

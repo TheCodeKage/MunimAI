@@ -731,9 +731,11 @@ class WhatsAppClient:
         chat_id: str,
         prompt: str,
         choices: list[str],
+        *,
+        multi_select: bool = False,
     ) -> Any:
         messages_service = getattr(client, "messages", None)
-        poll_options = {"selectableCount": 1}
+        poll_options = {"selectableCount": 0 if multi_select else 1}
         candidates = (
             getattr(messages_service, "send_poll_message", None),
             getattr(client, "sendPollMessage_", None),
@@ -932,11 +934,13 @@ class WhatsAppClient:
         mode: ConfirmationMode | None = None,
         timeout_seconds: float | None = None,
         confirmation_id: str | None = None,
+        multi_select: bool = False,
     ) -> PendingConfirmation:
         """Send a confirmation prompt to self-chat and register it for response tracking.
 
-        When ``mode="poll"`` (the default), sends a single-select WhatsApp Poll and
-        automatically falls back to a numbered text prompt if poll creation fails.
+        When ``mode="poll"`` (the default), sends a WhatsApp Poll (single-select by
+        default, or multi-select when ``multi_select=True``) and automatically falls back
+        to a numbered text prompt if poll creation fails.
         """
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConfirmationError("Confirmation prompt must be non-empty")
@@ -959,7 +963,13 @@ class WhatsAppClient:
         if effective_mode == "poll":
             choices = [opt.label for opt in normalized_options]
             try:
-                raw = await self._call_send_poll(client, chat_id, prompt.strip(), choices)
+                raw = await self._call_send_poll(
+                    client,
+                    chat_id,
+                    prompt.strip(),
+                    choices,
+                    multi_select=multi_select,
+                )
                 sent_message_id = _extract_receipt_message_id(raw)
                 self._record_bot_message_id(sent_message_id)
             except Exception as exc:  # noqa: BLE001 - intentional fallback to text confirmation
@@ -970,7 +980,9 @@ class WhatsAppClient:
                 actual_mode = "text"
 
         if actual_mode == "text":
-            formatted = format_text_confirmation(prompt, normalized_options)
+            formatted = format_text_confirmation(
+                prompt, normalized_options, multi_select=multi_select
+            )
             sent = await self.send_to_self(formatted, quoted_message_id=quoted_message_id)
             sent_message_id = sent.message_id
 
@@ -983,12 +995,14 @@ class WhatsAppClient:
             thread_id=thread_id,
             confirmation_id=confirmation_id,
             timeout_seconds=effective_timeout,
+            multi_select=multi_select,
         )
         logger.info(
-            "Requested self-chat confirmation %s (thread_id=%s, mode=%s, message_id=%s, options=%s)",
+            "Requested self-chat confirmation %s (thread_id=%s, mode=%s, multi_select=%s, message_id=%s, options=%s)",
             pending.confirmation_id,
             pending.thread_id,
             pending.mode,
+            pending.multi_select,
             pending.message_id,
             [opt.label for opt in pending.options],
         )
@@ -1003,6 +1017,7 @@ class WhatsAppClient:
         quoted_message_id: str | None = None,
         mode: ConfirmationMode | None = None,
         timeout_seconds: float | None = None,
+        multi_select: bool = False,
     ) -> ConfirmationResponse:
         """Send a confirmation prompt to self-chat and await the user's decision inline."""
         pending = await self.request_confirmation(
@@ -1012,6 +1027,7 @@ class WhatsAppClient:
             quoted_message_id=quoted_message_id,
             mode=mode,
             timeout_seconds=timeout_seconds,
+            multi_select=multi_select,
         )
         return await self._confirmations.wait(pending.confirmation_id, timeout=timeout_seconds)
 

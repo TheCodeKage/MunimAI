@@ -745,3 +745,97 @@ async def test_client_clear_session_dir_falls_back_to_in_place_storage_wipe(
     assert not idb_dir.exists()
     assert not ls_dir.exists()
     assert locked_file.is_file()
+
+
+@pytest.mark.asyncio
+async def test_client_multi_select_poll_confirm_by_poll_option_and_text_message(
+    tmp_path: Path,
+) -> None:
+    fake = _FakeWPPClient()
+    confirmations: list[ConfirmationResponse] = []
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(audio_dir=tmp_path / "audio", webhook_url=None),
+        on_confirmation=confirmations.append,
+        client=fake,
+    )
+
+    options = [
+        ConfirmOption("contact:0", "Amit Sharma (+919800010001)"),
+        ConfirmOption("contact:1", "Amit Patel (+919800010002)"),
+        ConfirmOption("contact:2", "Amit Verma (+919800010003)"),
+        ConfirmOption("confirm", "Confirm & Import Selected", submits=True),
+        ConfirmOption("cancel", "Cancel", cancels=True),
+    ]
+
+    async with wa:
+        # 1. Confirm via Confirm option in multi-select poll (selectableCount=0)
+        p1 = await wa.request_confirmation(
+            "Select contacts to import:",
+            options=options,
+            thread_id="cmd_imp1",
+            multi_select=True,
+        )
+        assert p1.multi_select is True
+        assert fake.messages.sent_polls[-1][3] == {"selectableCount": 0}
+
+        # Toggle option 0 -> stays pending
+        await fake.events.emit(
+            "onPollResponse",
+            {
+                "msgId": p1.message_id,
+                "selectedOptions": [{"name": "Amit Sharma (+919800010001)", "localId": 0}],
+            },
+        )
+        assert confirmations == []
+
+        # Toggle option 2 + Confirm -> resolves with both!
+        await fake.events.emit(
+            "onPollResponse",
+            {
+                "msgId": p1.message_id,
+                "selectedOptions": [
+                    {"name": "Amit Sharma (+919800010001)", "localId": 0},
+                    None,
+                    {"name": "Amit Verma (+919800010003)", "localId": 2},
+                    {"name": "Confirm & Import Selected", "localId": 3},
+                ],
+            },
+        )
+        assert len(confirmations) == 1
+        assert confirmations[0].approved is True
+        assert confirmations[0].selected_option_ids == ("contact:0", "contact:2")
+        assert confirmations[0].source == "poll"
+
+        # 2. Confirm via text message ('confirm') after ticking poll checkboxes
+        p2 = await wa.request_confirmation(
+            "Select customers to delete:",
+            options=options,
+            thread_id="cmd_del2",
+            multi_select=True,
+        )
+        await fake.events.emit(
+            "onPollResponse",
+            {
+                "msgId": p2.message_id,
+                "selectedOptions": [None, {"name": "Amit Patel (+919800010002)", "localId": 1}],
+            },
+        )
+        assert len(confirmations) == 1
+
+        await fake.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_USER_CONFIRM_TEXT",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "confirm",
+            },
+        )
+        assert len(confirmations) == 2
+        assert confirmations[1].approved is True
+        assert confirmations[1].selected_option_ids == ("contact:1",)
+        assert confirmations[1].source == "text"
+        assert confirmations[1].thread_id == "cmd_del2"

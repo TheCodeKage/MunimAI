@@ -499,3 +499,362 @@ async def test_undo_keeps_created_user_and_ignores_reminders_and_cancels_pending
     assert cancel_out is not None and cancel_out.status == "cancelled"
     assert orch.list_pending_sessions() == []
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_import_contacts_query_multiple_matches_uses_multi_select_poll(tmp_path: Path) -> None:
+    contacts = [
+        WhatsAppContact(
+            contact_id="919800010001@c.us",
+            name="Amit Sharma",
+            phone_number="+919800010001",
+            is_my_contact=True,
+        ),
+        WhatsAppContact(
+            contact_id="919800010002@c.us",
+            name="Amit Patel",
+            phone_number="+919800010002",
+            is_my_contact=True,
+        ),
+        WhatsAppContact(
+            contact_id="919800010003@c.us",
+            name="Amit Verma",
+            phone_number="+919800010003",
+            is_my_contact=False,
+        ),
+        WhatsAppContact(
+            contact_id="919800010004@c.us",
+            name="Vishnu Gupta",
+            phone_number="+919800010004",
+            is_my_contact=True,
+        ),
+    ]
+    orch, db, wa = _setup(tmp_path, contacts=contacts)
+    await orch.handle_whatsapp_text_message(_msg("/lang en"))
+
+    # 1. Multiple matches -> MUST NOT auto-add all; sends multi-select poll with Confirm & Cancel
+    out = await orch.handle_whatsapp_text_message(_msg("/importcontacts amit"))
+    assert out is not None
+    assert out.status == "needs_confirmation"
+    assert out.multi_select is True
+    assert db.list_users() == []  # Nothing imported yet!
+    assert wa.confirmations_sent[-1]["multi_select"] is True
+    assert any(o.submits for o in out.options)
+    assert any(o.cancels for o in out.options)
+    contact_opts = [o for o in out.options if o.id.startswith("contact:")]
+    assert len(contact_opts) == 3
+
+    # 2. Confirm only 2 of the 3 matched contacts -> only those 2 are added!
+    done = await orch.handle_whatsapp_confirmation(
+        ConfirmationResponse(
+            confirmation_id="conf_imp_1",
+            thread_id=out.thread_id,
+            approved=True,
+            selected_option_id="contact:0",
+            selected_label="Amit Sharma (+919800010001), Amit Verma (+919800010003)",
+            selected_index=0,
+            selected_option_ids=("contact:0", "contact:2"),
+            selected_labels=("Amit Sharma (+919800010001)", "Amit Verma (+919800010003)"),
+            selected_indices=(0, 2),
+            source="poll",
+            responded_at=1.0,
+        )
+    )
+    assert done is not None and done.status == "completed"
+    assert done.data["imported"] == 2
+    assert db.get_user_by_phone("+919800010001") is not None
+    assert db.get_user_by_phone("+919800010002") is None  # Unselected contact NOT added!
+    assert db.get_user_by_phone("+919800010003") is not None
+
+    # 3. Single remaining match for '/importcontacts amit' -> imports directly
+    out_single = await orch.handle_whatsapp_text_message(_msg("/importcontacts amit"))
+    assert out_single is not None and out_single.status == "completed"
+    assert out_single.data["imported"] == 1
+    assert db.get_user_by_phone("+919800010002") is not None
+
+    # 4. Fuzzy typo match on '/importcontacts vishno' -> matches Vishnu Gupta and imports directly
+    out_fuzzy = await orch.handle_whatsapp_text_message(_msg("/importcontacts vishno"))
+    assert out_fuzzy is not None and out_fuzzy.status == "completed"
+    assert db.get_user_by_phone("+919800010004") is not None
+
+    # 5. No match -> friendly error
+    out_none = await orch.handle_whatsapp_text_message(_msg("/importcontacts zzzzzz"))
+    assert out_none is not None and out_none.status == "error"
+    assert "No WhatsApp contacts found" in out_none.response_text
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_multiple_and_duplicate_names_uses_multi_select_poll_without_crashing(
+    tmp_path: Path,
+) -> None:
+    orch, db, wa = _setup(tmp_path)
+    await orch.handle_whatsapp_text_message(_msg("/lang en"))
+
+    # Create duplicate identical names (same name, same ₹0 balance, same 100% similarity)
+    # Previously this crashed WhatsApp ConfirmationManager.normalize_options with Duplicate label!
+    u1 = db.create_user(name="Amit", phone_number="+919811100001")
+    u2 = db.create_user(name="Amit", phone_number="+919811100002")
+    u3 = db.create_user(name="Amit", phone_number=None)
+    u4 = db.create_user(name="Amit", phone_number=None)
+    u5 = db.create_user(name="Amit Kumar", phone_number="+919811100005")
+
+    # 1. /delete Amit -> sends multi-select poll cleanly without raising ConfirmationError
+    del_out = await orch.handle_whatsapp_text_message(_msg("/delete Amit"))
+    assert del_out is not None
+    assert del_out.status == "needs_confirmation"
+    assert del_out.multi_select is True
+    assert wa.confirmations_sent[-1]["multi_select"] is True
+
+    # All option labels must be unique (case-insensitive)
+    labels = [o.label.casefold() for o in del_out.options]
+    assert len(labels) == len(set(labels))
+    assert any(o.submits for o in del_out.options)
+    assert any(o.cancels for o in del_out.options)
+
+    # All 5 matching users should be offered (not hidden by confident-single-match!)
+    user_opt_ids = {o.id for o in del_out.options if o.id.startswith("user:")}
+    assert user_opt_ids == {f"user:{u1.id}", f"user:{u2.id}", f"user:{u3.id}", f"user:{u4.id}", f"user:{u5.id}"}
+
+    # 2. Sending 'confirm' before selecting anything gives a helpful hint and keeps session alive
+    hint = await orch.handle_whatsapp_text_message(_msg("confirm", msg_id="m_hint"))
+    assert hint is not None
+    assert "select at least one option" in hint.response_text.lower()
+    assert len(orch.list_pending_sessions()) == 1
+
+    # 3. Select 3 of the 5 users via multi-select confirmation -> deletes only those 3!
+    res = await orch.handle_whatsapp_confirmation(
+        ConfirmationResponse(
+            confirmation_id="conf_del_multi",
+            thread_id=del_out.thread_id,
+            approved=True,
+            selected_option_id=f"user:{u1.id}",
+            selected_label="Amit, Amit, Amit Kumar",
+            selected_index=0,
+            selected_option_ids=(f"user:{u1.id}", f"user:{u3.id}", f"user:{u5.id}"),
+            selected_labels=("Amit", "Amit", "Amit Kumar"),
+            selected_indices=(0, 2, 4),
+            source="poll",
+            responded_at=1.0,
+        )
+    )
+    assert res is not None and res.status == "completed"
+    assert res.data["deleted_count"] == 3
+    assert "Deleted 3 customers" in res.response_text
+    assert db.get_user(u1.id) is None
+    assert db.get_user(u2.id) is not None
+    assert db.get_user(u3.id) is None
+    assert db.get_user(u4.id) is not None
+    assert db.get_user(u5.id) is None
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_real_whatsapp_client_multi_select_wire_importcontacts_and_delete(
+    tmp_path: Path,
+) -> None:
+    """Full wire test: real WhatsAppClient <-> MunimOrchestrator for multi-select polls."""
+    from dataclasses import dataclass
+    from typing import Any
+    from whatsapp import WhatsAppClient, WhatsAppConfig
+
+    @dataclass(frozen=True)
+    class _Receipt:
+        state: str
+        message_id: str
+
+    class _Events:
+        def __init__(self) -> None:
+            self.listeners: dict[str, list[Any]] = {}
+
+        def on(self, name: str, cb: Any) -> Any:
+            self.listeners.setdefault(name, []).append(cb)
+            return lambda: None
+
+        def on_any_message(self, cb: Any) -> Any:
+            return self.on("onAnyMessage", cb)
+
+        async def emit(self, name: str, payload: dict[str, Any]) -> None:
+            for cb in list(self.listeners.get(name, [])):
+                await cb(payload)
+
+    class _Messages:
+        def __init__(self) -> None:
+            self.sent_polls: list[tuple[str, str, list[str], dict[str, Any]]] = []
+            self.sent_texts: list[tuple[str, str]] = []
+            self._n = 0
+
+        async def send_poll_message(
+            self, chat_id: str, name: str, choices: list[str], options: dict[str, Any]
+        ) -> _Receipt:
+            self._n += 1
+            self.sent_polls.append((chat_id, name, choices, options))
+            return _Receipt("confirmed", f"true_{chat_id}_POLL{self._n}")
+
+        async def send_text(self, to: str, content: str, options: dict[str, Any] | None = None) -> _Receipt:
+            self._n += 1
+            self.sent_texts.append((to, content))
+            return _Receipt("confirmed", f"true_{to}_TXT{self._n}")
+
+        async def reply(self, to: str, content: str, quoted_msg: str) -> _Receipt:
+            self._n += 1
+            self.sent_texts.append((to, content))
+            return _Receipt("confirmed", f"true_{to}_REP{self._n}")
+
+    class _Bridge:
+        def __init__(self) -> None:
+            self.events = _Events()
+            self.messages = _Messages()
+
+        async def connect(self) -> Any:
+            return self
+
+        async def close(self) -> None:
+            return None
+
+        async def get_wid(self) -> str:
+            return "919876543210@c.us"
+
+        async def getAllContacts_(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": {"_serialized": "919800020001@c.us", "user": "919800020001"},
+                    "name": "Rahul",
+                    "isMyContact": True,
+                },
+                {
+                    "id": {"_serialized": "919800020002@c.us", "user": "919800020002"},
+                    "name": "Rahul",
+                    "isMyContact": True,
+                },
+                {
+                    "id": {"_serialized": "919800020003@c.us", "user": "919800020003"},
+                    "name": "Rahul Sharma",
+                    "isMyContact": True,
+                },
+            ]
+
+    bridge = _Bridge()
+    wa = WhatsAppClient(
+        WhatsAppConfig(audio_dir=tmp_path / "audio", webhook_url=None),
+        client=bridge,
+    )
+    settings = make_test_settings(tmp_path, whatsapp_enabled=True)
+    db = LedgerDatabase(":memory:")
+    loop = asyncio.get_running_loop()
+    tools = build_agent_tools(
+        db=db,
+        settings=settings,
+        send_whatsapp_message=wa.send_message,
+        get_event_loop=lambda: loop,
+    )
+    graph = build_graph(
+        tools=tools,
+        extractor=FakeExtractor(default_rule_extractor),
+        use_llm_reporter=False,
+    )
+    orch = MunimOrchestrator(
+        settings=settings,
+        db=db,
+        stt_engine=STTEngine(provider=FakeSTTProvider()),
+        stt_default_options=TranscriptionOptions(),
+        runner=AgentRunner(graph),
+        tools=tools,
+        whatsapp=wa,
+    )
+    wa.on_confirmation(orch.handle_whatsapp_confirmation)
+    wa.on_text_message(orch.handle_whatsapp_text_message)
+
+    async with wa:
+        await bridge.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_CMD_LANG",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "/lang en",
+            },
+        )
+
+        # 1. /importcontacts rahul -> multi-select poll (selectableCount=0)
+        await bridge.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_CMD_IMP",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "/importcontacts rahul",
+            },
+        )
+        assert len(bridge.messages.sent_polls) == 1
+        _, _, imp_choices, imp_opts = bridge.messages.sent_polls[0]
+        assert imp_opts == {"selectableCount": 0}
+        assert len(imp_choices) == 5  # 3 contacts + Confirm + Cancel
+        imp_poll_id = wa.pending_confirmations[0].message_id
+
+        # Tick contacts 0 and 1, then end with text message "done"
+        await bridge.events.emit(
+            "onPollResponse",
+            {
+                "msgId": imp_poll_id,
+                "selectedOptions": [
+                    {"name": imp_choices[0], "localId": 0},
+                    {"name": imp_choices[1], "localId": 1},
+                ],
+            },
+        )
+        assert db.list_users() == []  # Still waiting for confirmation
+
+        await bridge.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_DONE1",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "done",
+            },
+        )
+        assert len(db.list_users()) == 2
+        assert db.get_user_by_phone("+919800020001") is not None
+        assert db.get_user_by_phone("+919800020002") is not None
+        assert db.get_user_by_phone("+919800020003") is None
+
+        # 2. /delete rahul with TWO identical "Rahul" accounts -> multi-select poll, confirm via poll option
+        await bridge.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_CMD_DEL",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "/delete rahul",
+            },
+        )
+        assert len(bridge.messages.sent_polls) == 2
+        _, _, del_choices, del_opts = bridge.messages.sent_polls[1]
+        assert del_opts == {"selectableCount": 0}
+        assert len(del_choices) == 4  # 2 Rahuls + Confirm + Cancel
+        del_poll_id = wa.pending_confirmations[0].message_id
+
+        # Select both Rahuls and tap Confirm option in poll
+        await bridge.events.emit(
+            "onPollResponse",
+            {
+                "msgId": del_poll_id,
+                "selectedOptions": [
+                    {"name": del_choices[0], "localId": 0},
+                    {"name": del_choices[1], "localId": 1},
+                    {"name": del_choices[2], "localId": 2},
+                ],
+            },
+        )
+        assert db.list_users() == []
+        assert "Deleted 2 customers" in bridge.messages.sent_texts[-1][1]
+    db.close()

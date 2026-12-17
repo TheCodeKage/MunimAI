@@ -100,6 +100,34 @@ def render_undo_confirm_label(lang: ResponseLanguage) -> str:
     return "Yes, Undo" if lang == ResponseLanguage.EN else "Haan, Undo karein"
 
 
+def render_confirm_import_label(lang: ResponseLanguage) -> str:
+    return (
+        "Confirm & Import Selected"
+        if lang == ResponseLanguage.EN
+        else "Haan, Chune hue import karein"
+    )
+
+
+def render_confirm_delete_label(lang: ResponseLanguage) -> str:
+    return (
+        "Confirm & Delete Selected"
+        if lang == ResponseLanguage.EN
+        else "Haan, Chune hue delete karein"
+    )
+
+
+def render_multi_select_empty_hint(lang: ResponseLanguage) -> str:
+    if lang == ResponseLanguage.EN:
+        return (
+            "Please select at least one option in the poll first "
+            "(or reply with option numbers like '1, 2', 'all', or 'cancel')."
+        )
+    return (
+        "Kripya pehle poll mein kam se kam ek option chunein "
+        "(ya numbers bhejein jaise '1, 2', 'all', ya 'cancel' likhein)."
+    )
+
+
 def render_add_user_option_label(proposed_name: str, lang: ResponseLanguage) -> str:
     if lang == ResponseLanguage.EN:
         return f"Add new customer '{proposed_name}'"
@@ -281,15 +309,25 @@ def render_user_deleted(name: str, lang: ResponseLanguage) -> str:
     return f"Customer '{name}' aur unka poora hisaab delete kar diya gaya hai."
 
 
+def render_users_deleted(names: Sequence[str], lang: ResponseLanguage) -> str:
+    if len(names) == 1:
+        return render_user_deleted(names[0], lang)
+    joined = ", ".join(names)
+    if lang == ResponseLanguage.EN:
+        return f"Deleted {len(names)} customers and their transaction histories: {joined}."
+    return f"{len(names)} customers aur unka poora hisaab delete kar diya gaya hai: {joined}."
+
+
 def render_delete_confirm_prompt(
     candidates: Sequence[Any],
     lang: ResponseLanguage,
     *,
     currency_symbol: str = "₹",
+    total_matches: int | None = None,
 ) -> str:
     if len(candidates) == 1:
         cand = candidates[0]
-        bal = float((cand.metadata or {}).get("balance", 0.0))
+        bal = float((cand.metadata or {}).get("balance") or 0.0)
         bal_str = _format_balance_status(bal, lang, currency_symbol)
         if lang == ResponseLanguage.EN:
             return (
@@ -300,9 +338,25 @@ def render_delete_confirm_prompt(
             f"Delete confirm karein: Kya '{cand.display_name}' (balance: {bal_str}) "
             "aur unke sabhi transactions hamesha ke liye delete karein?"
         )
+    cap_en = (
+        f" (showing top {len(candidates)} of {total_matches})"
+        if total_matches is not None and total_matches > len(candidates)
+        else ""
+    )
+    cap_hi = (
+        f" (top {len(candidates)} of {total_matches} dikhaye gaye hain)"
+        if total_matches is not None and total_matches > len(candidates)
+        else ""
+    )
     if lang == ResponseLanguage.EN:
-        return "Multiple customers matched. Which customer do you want to permanently delete?"
-    return "Kai customers mile hain. Aap kis customer ko hamesha ke liye delete karna chahte hain?"
+        return (
+            f"Multiple customers matched{cap_en}. Select the ones to permanently delete, "
+            f"then tap '{render_confirm_delete_label(lang)}' (or reply 'confirm' / 'done'):"
+        )
+    return (
+        f"Kai customers mile hain{cap_hi}. Jinhe hamesha ke liye delete karna hai unhe chunein, "
+        f"phir '{render_confirm_delete_label(lang)}' par tap karein (ya 'confirm' / 'done' bhejein):"
+    )
 
 
 def render_disambiguate_command_prompt(
@@ -324,20 +378,60 @@ def render_disambiguate_command_prompt(
     return f"'{query}' ke liye customer chunein:"
 
 
+def render_no_contact_match(query: str, lang: ResponseLanguage) -> str:
+    if lang == ResponseLanguage.EN:
+        return f"No WhatsApp contacts found matching '{query}'."
+    return f"'{query}' se milta hua koi WhatsApp contact nahi mila."
+
+
+def render_import_contacts_confirm_prompt(
+    query: str,
+    *,
+    total_matches: int,
+    shown_count: int,
+    lang: ResponseLanguage,
+) -> str:
+    cap_en = f" (showing top {shown_count} of {total_matches})" if total_matches > shown_count else ""
+    cap_hi = (
+        f" (top {shown_count} of {total_matches} dikhaye gaye hain)"
+        if total_matches > shown_count
+        else ""
+    )
+    if lang == ResponseLanguage.EN:
+        return (
+            f"Multiple WhatsApp contacts matched '{query}'{cap_en}. "
+            f"Select the ones to import, then tap '{render_confirm_import_label(lang)}' "
+            "(or reply 'confirm' / 'done'):"
+        )
+    return (
+        f"'{query}' se kai WhatsApp contacts mile hain{cap_hi}. "
+        f"Jinhe import karna hai unhe chunein, phir '{render_confirm_import_label(lang)}' "
+        "par tap karein (ya 'confirm' / 'done' bhejein):"
+    )
+
+
 def render_import_contacts_summary(
     imported_count: int,
     skipped_existing: int,
     skipped_no_phone: int,
     lang: ResponseLanguage,
+    *,
+    imported_names: Sequence[str] | None = None,
 ) -> str:
+    names_suffix = ""
+    if imported_names:
+        joined = ", ".join(imported_names)
+        names_suffix = f"\nAdded: {joined}" if lang == ResponseLanguage.EN else f"\nAdd hue: {joined}"
     if lang == ResponseLanguage.EN:
         return (
             f"WhatsApp contacts import complete: {imported_count} added, "
             f"{skipped_existing} already existed, {skipped_no_phone} skipped (no phone)."
+            f"{names_suffix}"
         )
     return (
         f"WhatsApp contacts import complete: {imported_count} naye add hue, "
         f"{skipped_existing} pehle se the, {skipped_no_phone} skip hue (bina phone)."
+        f"{names_suffix}"
     )
 
 

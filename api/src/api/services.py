@@ -6,11 +6,14 @@ import asyncio
 import logging
 import re
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
+
+from rapidfuzz import fuzz
 
 from agent import (
     AgentRunner,
@@ -43,15 +46,20 @@ from api.messages import (
     render_cancel_label,
     render_cancelled,
     render_command_usage,
+    render_confirm_delete_label,
+    render_confirm_import_label,
     render_confirm_label,
     render_confirmation_prompt,
     render_delete_confirm_prompt,
     render_disambiguate_command_prompt,
     render_error,
     render_help_menu,
+    render_import_contacts_confirm_prompt,
     render_import_contacts_summary,
     render_invalid_phone_prompt,
     render_language_updated,
+    render_multi_select_empty_hint,
+    render_no_contact_match,
     render_no_customer_match,
     render_phone_updated,
     render_reminder_language_updated,
@@ -67,6 +75,7 @@ from api.messages import (
     render_user_created,
     render_user_deleted,
     render_user_renamed,
+    render_users_deleted,
     render_users_list,
     resolve_response_language,
 )
@@ -86,6 +95,11 @@ _REMINDER_LANGUAGE_SETTING_KEY = "reminder_language_preference"
 _SKIP_TOKENS = frozenset({"skip", "none", "na", "n/a", "-", "chhodo", "chodo", "baad mein"})
 _CLEAR_PHONE_TOKENS = frozenset({"clear", "none", "remove", "delete", "-"})
 _CANCEL_TOKENS = frozenset({"cancel", "stop", "abort", "no", "nahi", "na", "band karo"})
+_MULTI_SUBMIT_HINT_TOKENS = frozenset(
+    {"yes", "y", "ok", "okay", "haan", "ha", "confirm", "done", "submit", "finish", "finished", "go", "proceed", "👍", "✅"}
+)
+_MAX_POLL_ITEMS = 10  # WhatsApp polls allow max 12 options (10 items + Confirm + Cancel)
+_MAX_POLL_LABEL_LEN = 96
 _LANG_CMD_RE = re.compile(
     r"^/?(?:lang|language|bhasha)\s+(auto|default|en|eng|english|hi|hindi|hinglish)$",
     re.IGNORECASE,
@@ -116,11 +130,70 @@ class _PendingSession:
     quoted_message_id: str | None = None
     has_agent_interrupt: bool = False
     contact_suggestions: dict[str, WhatsAppContact] = field(default_factory=dict)
-    command_action: Literal["delete_user", "update_phone", "rename_user", "undo_thread"] | None = (
-        None
-    )
+    command_action: (
+        Literal["delete_user", "update_phone", "rename_user", "undo_thread", "import_contacts"]
+        | None
+    ) = None
     command_payload: dict[str, Any] = field(default_factory=dict)
+    multi_select: bool = False
     created_at: float = field(default_factory=time.time)
+
+
+def _truncate_poll_label(label: str, max_len: int = _MAX_POLL_LABEL_LEN) -> str:
+    cleaned = " ".join(label.split()).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return f"{cleaned[: max_len - 3].rstrip()}..."
+
+
+def _deduplicate_option_labels(
+    options: Sequence[ConfirmationOptionDTO],
+) -> list[ConfirmationOptionDTO]:
+    """Ensure every confirmation option label is non-empty, concise, and case-insensitively unique."""
+    seen: set[str] = set()
+    result: list[ConfirmationOptionDTO] = []
+    for opt in options:
+        base = _truncate_poll_label(opt.label)
+        candidate = base
+        suffix_num = 2
+        while candidate.casefold() in seen:
+            suffix = f" #{suffix_num}"
+            candidate = f"{_truncate_poll_label(base, _MAX_POLL_LABEL_LEN - len(suffix))}{suffix}"
+            suffix_num += 1
+        seen.add(candidate.casefold())
+        result.append(
+            ConfirmationOptionDTO(
+                id=opt.id,
+                label=candidate,
+                cancels=opt.cancels,
+                submits=opt.submits,
+            )
+        )
+    return result
+
+
+def _format_candidate_label(
+    match: Any,
+    *,
+    name_counts: dict[str, int],
+    include_balance: bool = False,
+    currency_symbol: str = "₹",
+) -> str:
+    meta = match.metadata or {}
+    phone = meta.get("phone_number")
+    duplicate_name = name_counts.get(match.display_name.casefold(), 0) > 1
+    if include_balance:
+        bal = float(meta.get("balance") or 0.0)
+        bal_short = format_amount(bal, currency_symbol)
+        if phone:
+            return f"{match.display_name} ({bal_short}, {phone})"
+        if duplicate_name:
+            return f"{match.display_name} ({bal_short}, {match.user_id})"
+        return f"{match.display_name} ({bal_short}, {match.similarity:.0%})"
+    if duplicate_name:
+        disambiguator = phone or match.user_id
+        return f"{match.display_name} ({disambiguator}, {match.similarity:.0%})"
+    return f"{match.display_name} ({match.similarity:.0%})"
 
 
 class MunimOrchestrator:
@@ -287,10 +360,11 @@ class MunimOrchestrator:
             return None
 
         logger.info(
-            "Received WhatsApp confirmation [thread=%s approved=%s option_id=%s source=%s]",
+            "Received WhatsApp confirmation [thread=%s approved=%s option_id=%s option_ids=%s source=%s]",
             thread_id,
             response.approved,
             response.selected_option_id,
+            list(response.selected_option_ids),
             response.source,
         )
         await self._record_thread_message(thread_id, response.raw_message_id)
@@ -307,6 +381,9 @@ class MunimOrchestrator:
                 thread_id=thread_id,
                 approved=response.approved,
                 selected_option_id=response.selected_option_id,
+                selected_option_ids=(
+                    list(response.selected_option_ids) if response.selected_option_ids else None
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("Confirmation handling failed [thread=%s]: %s", thread_id, exc)
@@ -330,10 +407,18 @@ class MunimOrchestrator:
 
         # 0. Swipe-right 'undo' reply to cleanly revert a thread's transactions (with confirmation)
         if _UNDO_CMD_RE.match(text):
-            undo_outcome = await self.request_undo_by_message(
-                quoted_message_id=message.quoted_message_id,
-                reply_message_id=message.message_id,
-            )
+            try:
+                undo_outcome = await self.request_undo_by_message(
+                    quoted_message_id=message.quoted_message_id,
+                    reply_message_id=message.message_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Undo command failed [msg=%s]: %s", message.message_id, exc)
+                await self._safe_send_to_self(
+                    render_error("internal", str(exc), self._current_command_language()),
+                    quoted_message_id=message.message_id,
+                )
+                return None
             await self._dispatch_outcome_to_whatsapp(
                 undo_outcome,
                 quoted_message_id=message.message_id,
@@ -341,10 +426,18 @@ class MunimOrchestrator:
             return undo_outcome
 
         # 1. Settings & customer management commands (/help, /users, /add, /phone, /rename, /delete, /lang, /reminderlang, /importcontacts)
-        cmd_outcome = await self._try_handle_self_command(
-            text,
-            quoted_message_id=message.message_id,
-        )
+        try:
+            cmd_outcome = await self._try_handle_self_command(
+                text,
+                quoted_message_id=message.message_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Self-chat command failed [text=%r]: %s", text, exc)
+            await self._safe_send_to_self(
+                render_error("internal", str(exc), self._current_command_language()),
+                quoted_message_id=message.message_id,
+            )
+            return None
         if cmd_outcome is not None:
             await self._dispatch_outcome_to_whatsapp(
                 cmd_outcome,
@@ -355,6 +448,21 @@ class MunimOrchestrator:
         # 2. Active phone number capture for the Add-New-User onboarding flow
         thread_id = self._find_awaiting_phone_thread()
         if thread_id is None:
+            # 2.5 Helpful hint if user sends 'confirm'/'done' while a multi-select poll has no votes yet
+            if text.casefold() in _MULTI_SUBMIT_HINT_TOKENS:
+                multi_session = self._find_active_multi_select_session()
+                if multi_session is not None:
+                    hint = TurnOutcomeDTO(
+                        thread_id=multi_session.thread_id,
+                        status="error",
+                        response_text=render_multi_select_empty_hint(multi_session.language),
+                        language=multi_session.language,
+                    )
+                    await self._safe_send_to_self(
+                        hint.response_text,
+                        quoted_message_id=message.message_id,
+                    )
+                    return hint
             logger.debug("Ignoring self-chat text with no active phone prompt: %r", text)
             return None
 
@@ -486,6 +594,7 @@ class MunimOrchestrator:
                 import_match.group(1).strip(),
                 thread_id=thread_id,
                 lang=cmd_lang,
+                quoted_message_id=quoted_message_id,
             )
 
         return None
@@ -587,6 +696,7 @@ class MunimOrchestrator:
                     cancels=True,
                 )
             )
+            options = _deduplicate_option_labels(options)
             self._pending_sessions[thread_id] = _PendingSession(
                 thread_id=thread_id,
                 kind="add_user_offer",
@@ -687,17 +797,23 @@ class MunimOrchestrator:
                 lang=lang,
             )
 
+        display_phone_matches = matches[:4]
+        phone_name_counts: dict[str, int] = {}
+        for m in display_phone_matches:
+            key = m.display_name.casefold()
+            phone_name_counts[key] = phone_name_counts.get(key, 0) + 1
         options = [
             ConfirmationOptionDTO(
                 id=f"user:{m.user_id}",
-                label=f"{m.display_name} ({m.similarity:.0%})",
+                label=_format_candidate_label(m, name_counts=phone_name_counts),
                 cancels=False,
             )
-            for m in matches[:4]
+            for m in display_phone_matches
         ]
         options.append(
             ConfirmationOptionDTO(id="cancel", label=render_cancel_label(lang), cancels=True)
         )
+        options = _deduplicate_option_labels(options)
         self._pending_sessions[thread_id] = _PendingSession(
             thread_id=thread_id,
             kind="command_confirmation",
@@ -757,17 +873,23 @@ class MunimOrchestrator:
                 lang=lang,
             )
 
+        display_rename_matches = matches[:4]
+        rename_name_counts: dict[str, int] = {}
+        for m in display_rename_matches:
+            key = m.display_name.casefold()
+            rename_name_counts[key] = rename_name_counts.get(key, 0) + 1
         options = [
             ConfirmationOptionDTO(
                 id=f"user:{m.user_id}",
-                label=f"{m.display_name} ({m.similarity:.0%})",
+                label=_format_candidate_label(m, name_counts=rename_name_counts),
                 cancels=False,
             )
-            for m in matches[:4]
+            for m in display_rename_matches
         ]
         options.append(
             ConfirmationOptionDTO(id="cancel", label=render_cancel_label(lang), cancels=True)
         )
+        options = _deduplicate_option_labels(options)
         self._pending_sessions[thread_id] = _PendingSession(
             thread_id=thread_id,
             kind="command_confirmation",
@@ -807,7 +929,7 @@ class MunimOrchestrator:
             self.db.fuzzy_search_users,
             name_query,
             min_similarity=self.settings.database.fuzzy_min_similarity,
-            limit=self.settings.database.fuzzy_max_candidates,
+            limit=max(self.settings.database.fuzzy_max_candidates, 50),
         )
         if not matches:
             return TurnOutcomeDTO(
@@ -817,24 +939,47 @@ class MunimOrchestrator:
                 language=lang,
             )
 
-        # Always require explicit confirmation before deleting a customer
-        display_matches = [matches[0]] if self._is_confident_single_match(matches) else matches[:4]
+        # Always require explicit confirmation before deleting a customer.
+        # Single match -> 2-option single-select confirm poll; multiple matches -> multi-select poll.
+        is_multi = len(matches) > 1
+        display_matches = matches[:_MAX_POLL_ITEMS] if is_multi else [matches[0]]
+
+        name_counts: dict[str, int] = {}
+        for m in display_matches:
+            key = m.display_name.casefold()
+            name_counts[key] = name_counts.get(key, 0) + 1
+
         options: list[ConfirmationOptionDTO] = []
         for m in display_matches:
-            bal = float((m.metadata or {}).get("balance", 0.0))
-            bal_short = format_amount(bal, self.settings.currency_symbol)
-            if len(display_matches) == 1:
+            if not is_multi:
                 label = (
                     f"Delete {m.display_name}"
                     if lang == ResponseLanguage.EN
                     else f"Haan, {m.display_name} delete karein"
                 )
             else:
-                label = f"{m.display_name} ({bal_short}, {m.similarity:.0%})"
-            options.append(ConfirmationOptionDTO(id=f"user:{m.user_id}", label=label, cancels=False))
+                label = _format_candidate_label(
+                    m,
+                    name_counts=name_counts,
+                    include_balance=True,
+                    currency_symbol=self.settings.currency_symbol,
+                )
+            options.append(
+                ConfirmationOptionDTO(id=f"user:{m.user_id}", label=label, cancels=False)
+            )
+        if is_multi:
+            options.append(
+                ConfirmationOptionDTO(
+                    id="confirm",
+                    label=render_confirm_delete_label(lang),
+                    cancels=False,
+                    submits=True,
+                )
+            )
         options.append(
             ConfirmationOptionDTO(id="cancel", label=render_cancel_label(lang), cancels=True)
         )
+        options = _deduplicate_option_labels(options)
 
         self._pending_sessions[thread_id] = _PendingSession(
             thread_id=thread_id,
@@ -843,6 +988,7 @@ class MunimOrchestrator:
             proposed_name=name_query,
             quoted_message_id=quoted_message_id,
             command_action="delete_user",
+            multi_select=is_multi,
         )
         return TurnOutcomeDTO(
             thread_id=thread_id,
@@ -851,10 +997,41 @@ class MunimOrchestrator:
                 display_matches,
                 lang,
                 currency_symbol=self.settings.currency_symbol,
+                total_matches=len(matches),
             ),
             language=lang,
             options=options,
+            multi_select=is_multi,
         )
+
+    async def _search_whatsapp_contacts_with_fuzzy(
+        self,
+        query: str,
+        *,
+        limit: int = 200,
+    ) -> list[WhatsAppContact]:
+        assert self.whatsapp is not None
+        contacts = await self.whatsapp.search_contacts(query, limit=limit)
+        if contacts:
+            return contacts
+
+        cleaned = query.strip().casefold()
+        if not cleaned:
+            return []
+        all_contacts = await self.whatsapp.list_contacts()
+        scored: list[tuple[float, bool, str, WhatsAppContact]] = []
+        for contact in all_contacts:
+            name_cf = contact.name.casefold()
+            push_cf = (contact.pushname or "").casefold()
+            sim = max(
+                fuzz.WRatio(cleaned, name_cf),
+                fuzz.ratio(cleaned, name_cf),
+                fuzz.WRatio(cleaned, push_cf) if push_cf else 0.0,
+            )
+            if sim >= 72.0:
+                scored.append((-sim, not contact.is_my_contact, name_cf, contact))
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in scored[:limit]]
 
     async def _cmd_import_contacts(
         self,
@@ -862,6 +1039,7 @@ class MunimOrchestrator:
         *,
         thread_id: str,
         lang: ResponseLanguage,
+        quoted_message_id: str | None = None,
     ) -> TurnOutcomeDTO:
         if self.whatsapp is None or not self.whatsapp.is_running:
             msg = (
@@ -871,41 +1049,183 @@ class MunimOrchestrator:
             )
             return TurnOutcomeDTO(thread_id=thread_id, status="error", response_text=msg, language=lang)
 
-        contacts = (
-            await self.whatsapp.search_contacts(query, limit=200)
-            if query
-            else await self.whatsapp.list_contacts()
-        )
-        imported = 0
+        if not query:
+            contacts = await self.whatsapp.list_contacts()
+            saved_contacts = [c for c in contacts if c.is_my_contact]
+            return await self._apply_import_contacts(
+                thread_id=thread_id,
+                contacts=saved_contacts,
+                lang=lang,
+            )
+
+        matched_contacts = await self._search_whatsapp_contacts_with_fuzzy(query, limit=200)
+        if not matched_contacts:
+            return TurnOutcomeDTO(
+                thread_id=thread_id,
+                status="error",
+                response_text=render_no_contact_match(query, lang),
+                language=lang,
+            )
+
+        importable: list[tuple[WhatsAppContact, str]] = []
+        seen_phones: set[str] = set()
         skipped_existing = 0
         skipped_no_phone = 0
-        for contact in contacts:
-            if not query and not contact.is_my_contact:
-                continue
+        for contact in matched_contacts:
             if not contact.phone_number:
                 skipped_no_phone += 1
                 continue
             try:
-                await asyncio.to_thread(
+                norm_phone = normalize_phone_number(
+                    contact.phone_number,
+                    default_region=self.settings.default_phone_region,
+                )
+            except ValueError:
+                skipped_no_phone += 1
+                continue
+            if not norm_phone:
+                skipped_no_phone += 1
+                continue
+            if norm_phone in seen_phones:
+                continue
+            existing = await asyncio.to_thread(self.db.get_user_by_phone, norm_phone)
+            if existing is not None:
+                skipped_existing += 1
+                continue
+            seen_phones.add(norm_phone)
+            importable.append((contact, norm_phone))
+
+        if not importable:
+            return TurnOutcomeDTO(
+                thread_id=thread_id,
+                status="completed",
+                response_text=render_import_contacts_summary(
+                    0, skipped_existing, skipped_no_phone, lang
+                ),
+                language=lang,
+                data={
+                    "imported": 0,
+                    "skipped_existing": skipped_existing,
+                    "skipped_no_phone": skipped_no_phone,
+                },
+            )
+
+        if len(importable) == 1:
+            return await self._apply_import_contacts(
+                thread_id=thread_id,
+                contacts=[importable[0][0]],
+                pre_skipped_existing=skipped_existing,
+                pre_skipped_no_phone=skipped_no_phone,
+                lang=lang,
+            )
+
+        # Multiple contacts matched -> ask the user to select which ones to import via multi-select poll
+        display_contacts = importable[:_MAX_POLL_ITEMS]
+        contact_suggestions: dict[str, WhatsAppContact] = {}
+        options: list[ConfirmationOptionDTO] = []
+        for idx, (contact, norm_phone) in enumerate(display_contacts):
+            opt_id = f"contact:{idx}"
+            contact_suggestions[opt_id] = contact
+            options.append(
+                ConfirmationOptionDTO(
+                    id=opt_id,
+                    label=f"{contact.name} ({norm_phone})",
+                    cancels=False,
+                    submits=False,
+                )
+            )
+        options.append(
+            ConfirmationOptionDTO(
+                id="confirm",
+                label=render_confirm_import_label(lang),
+                cancels=False,
+                submits=True,
+            )
+        )
+        options.append(
+            ConfirmationOptionDTO(
+                id="cancel",
+                label=render_cancel_label(lang),
+                cancels=True,
+                submits=False,
+            )
+        )
+        options = _deduplicate_option_labels(options)
+
+        self._pending_sessions[thread_id] = _PendingSession(
+            thread_id=thread_id,
+            kind="command_confirmation",
+            language=lang,
+            proposed_name=query,
+            quoted_message_id=quoted_message_id,
+            contact_suggestions=contact_suggestions,
+            command_action="import_contacts",
+            command_payload={
+                "query": query,
+                "skipped_existing": skipped_existing,
+                "skipped_no_phone": skipped_no_phone,
+            },
+            multi_select=True,
+        )
+        return TurnOutcomeDTO(
+            thread_id=thread_id,
+            status="needs_confirmation",
+            response_text=render_import_contacts_confirm_prompt(
+                query,
+                total_matches=len(importable),
+                shown_count=len(display_contacts),
+                lang=lang,
+            ),
+            language=lang,
+            options=options,
+            multi_select=True,
+        )
+
+    async def _apply_import_contacts(
+        self,
+        *,
+        thread_id: str,
+        contacts: Sequence[WhatsAppContact],
+        lang: ResponseLanguage,
+        pre_skipped_existing: int = 0,
+        pre_skipped_no_phone: int = 0,
+    ) -> TurnOutcomeDTO:
+        imported_users: list[dict[str, Any]] = []
+        imported_names: list[str] = []
+        skipped_existing = pre_skipped_existing
+        skipped_no_phone = pre_skipped_no_phone
+        for contact in contacts:
+            if not contact.phone_number:
+                skipped_no_phone += 1
+                continue
+            try:
+                created = await asyncio.to_thread(
                     self.db.create_user,
                     name=contact.name,
                     phone_number=contact.phone_number,
                 )
-                imported += 1
+                imported_users.append(created.to_dict())
+                imported_names.append(created.name)
             except DuplicatePhoneError:
                 skipped_existing += 1
             except ValueError:
                 skipped_no_phone += 1
 
+        imported = len(imported_users)
         return TurnOutcomeDTO(
             thread_id=thread_id,
             status="completed",
             response_text=render_import_contacts_summary(
-                imported, skipped_existing, skipped_no_phone, lang
+                imported,
+                skipped_existing,
+                skipped_no_phone,
+                lang,
+                imported_names=imported_names if imported <= 10 else None,
             ),
             language=lang,
             data={
                 "imported": imported,
+                "imported_users": imported_users,
                 "skipped_existing": skipped_existing,
                 "skipped_no_phone": skipped_no_phone,
             },
@@ -991,7 +1311,48 @@ class MunimOrchestrator:
             status="completed",
             response_text=render_user_deleted(existing.name, lang),
             language=lang,
-            data={"deleted_user": existing.to_dict()},
+            data={"deleted_user": existing.to_dict(), "deleted_users": [existing.to_dict()]},
+        )
+
+    async def _apply_delete_many(
+        self,
+        *,
+        thread_id: str,
+        user_ids: Sequence[str],
+        lang: ResponseLanguage,
+    ) -> TurnOutcomeDTO:
+        deleted = []
+        for uid in user_ids:
+            existing = await asyncio.to_thread(self.db.get_user, uid)
+            if existing is None:
+                continue
+            await asyncio.to_thread(self.db.delete_user, uid)
+            deleted.append(existing)
+
+        if not deleted:
+            return TurnOutcomeDTO(
+                thread_id=thread_id,
+                status="error",
+                response_text=render_no_customer_match(", ".join(user_ids), lang),
+                language=lang,
+            )
+        if len(deleted) == 1:
+            return TurnOutcomeDTO(
+                thread_id=thread_id,
+                status="completed",
+                response_text=render_user_deleted(deleted[0].name, lang),
+                language=lang,
+                data={"deleted_user": deleted[0].to_dict(), "deleted_users": [deleted[0].to_dict()]},
+            )
+        return TurnOutcomeDTO(
+            thread_id=thread_id,
+            status="completed",
+            response_text=render_users_deleted([u.name for u in deleted], lang),
+            language=lang,
+            data={
+                "deleted_users": [u.to_dict() for u in deleted],
+                "deleted_count": len(deleted),
+            },
         )
 
     # ------------------------------------------------------------------
@@ -1285,6 +1646,7 @@ class MunimOrchestrator:
         thread_id: str,
         approved: bool = True,
         selected_option_id: str | None = None,
+        selected_option_ids: Sequence[str] | None = None,
         selected_user_id: str | None = None,
         corrected_entities: dict[str, Any] | None = None,
         phone_number: str | None = None,
@@ -1297,9 +1659,14 @@ class MunimOrchestrator:
 
         lang = session.language
         option_id = (selected_option_id or "").strip()
+        option_ids = [
+            oid.strip() for oid in (selected_option_ids or ()) if isinstance(oid, str) and oid.strip()
+        ]
+        if not option_ids and option_id:
+            option_ids = [option_id]
 
         # 1. Cancellation
-        if not approved or option_id == "cancel":
+        if not approved or option_id == "cancel" or "cancel" in option_ids:
             await self._close_agent_interrupt_if_needed(session)
             self._clear_session(thread_id)
             return TurnOutcomeDTO(
@@ -1310,7 +1677,7 @@ class MunimOrchestrator:
                 intent=session.intent.value if session.intent else None,
             )
 
-        # 1.5 Self-chat command confirmations (/delete, /phone, /rename disambiguation, undo)
+        # 1.5 Self-chat command confirmations (/delete, /phone, /rename, /importcontacts, undo)
         if session.kind == "command_confirmation":
             self._clear_session(thread_id)
             if session.command_action == "undo_thread":
@@ -1328,12 +1695,41 @@ class MunimOrchestrator:
                     lang=lang,
                 )
 
-            resolved_uid = (
-                option_id.removeprefix("user:")
-                if option_id.startswith("user:")
-                else selected_user_id
-            )
-            if not resolved_uid:
+            if session.command_action == "import_contacts":
+                chosen_contacts: list[WhatsAppContact] = []
+                seen_opt_ids: set[str] = set()
+                for oid in option_ids:
+                    if oid in seen_opt_ids:
+                        continue
+                    contact = session.contact_suggestions.get(oid)
+                    if contact is not None:
+                        seen_opt_ids.add(oid)
+                        chosen_contacts.append(contact)
+                if not chosen_contacts:
+                    return TurnOutcomeDTO(
+                        thread_id=thread_id,
+                        status="cancelled",
+                        response_text=render_cancelled(lang),
+                        language=lang,
+                    )
+                return await self._apply_import_contacts(
+                    thread_id=thread_id,
+                    contacts=chosen_contacts,
+                    pre_skipped_existing=int(session.command_payload.get("skipped_existing", 0)),
+                    pre_skipped_no_phone=int(session.command_payload.get("skipped_no_phone", 0)),
+                    lang=lang,
+                )
+
+            resolved_uids: list[str] = []
+            for oid in option_ids:
+                if oid.startswith("user:"):
+                    uid = oid.removeprefix("user:")
+                    if uid and uid not in resolved_uids:
+                        resolved_uids.append(uid)
+            if not resolved_uids and selected_user_id:
+                resolved_uids.append(selected_user_id)
+
+            if not resolved_uids:
                 return TurnOutcomeDTO(
                     thread_id=thread_id,
                     status="cancelled",
@@ -1341,7 +1737,14 @@ class MunimOrchestrator:
                     language=lang,
                 )
             if session.command_action == "delete_user":
-                return await self._apply_delete(thread_id=thread_id, user_id=resolved_uid, lang=lang)
+                if len(resolved_uids) == 1:
+                    return await self._apply_delete(
+                        thread_id=thread_id, user_id=resolved_uids[0], lang=lang
+                    )
+                return await self._apply_delete_many(
+                    thread_id=thread_id, user_ids=resolved_uids, lang=lang
+                )
+            resolved_uid = resolved_uids[0]
             if session.command_action == "update_phone":
                 return await self._apply_phone_update(
                     thread_id=thread_id,
@@ -1569,11 +1972,16 @@ class MunimOrchestrator:
             contact_suggestions: dict[str, WhatsAppContact] = {}
 
             if uncertain_fuzzy and confirmation.candidates:
-                for cand in confirmation.candidates[:4]:
+                display_cands = confirmation.candidates[:4]
+                cand_name_counts: dict[str, int] = {}
+                for cand in display_cands:
+                    key = cand.display_name.casefold()
+                    cand_name_counts[key] = cand_name_counts.get(key, 0) + 1
+                for cand in display_cands:
                     options.append(
                         ConfirmationOptionDTO(
                             id=f"user:{cand.user_id}",
-                            label=f"{cand.display_name} ({cand.similarity:.0%})",
+                            label=_format_candidate_label(cand, name_counts=cand_name_counts),
                             cancels=False,
                         )
                     )
@@ -1606,6 +2014,7 @@ class MunimOrchestrator:
                         cancels=True,
                     )
                 )
+                options = _deduplicate_option_labels(options)
             else:
                 options = [
                     ConfirmationOptionDTO(
@@ -1741,6 +2150,7 @@ class MunimOrchestrator:
                 cancels=True,
             )
         )
+        options = _deduplicate_option_labels(options)
 
         self._pending_sessions[thread_id] = _PendingSession(
             thread_id=thread_id,
@@ -1941,6 +2351,12 @@ class MunimOrchestrator:
                 return tid
         return None
 
+    def _find_active_multi_select_session(self) -> _PendingSession | None:
+        for session in reversed(list(self._pending_sessions.values())):
+            if session.multi_select:
+                return session
+        return None
+
     async def _dispatch_outcome_to_whatsapp(
         self,
         outcome: TurnOutcomeDTO,
@@ -1952,7 +2368,12 @@ class MunimOrchestrator:
 
         if outcome.status == "needs_confirmation" and outcome.options:
             wa_options = [
-                ConfirmOption(id=opt.id, label=opt.label, cancels=opt.cancels)
+                ConfirmOption(
+                    id=opt.id,
+                    label=opt.label,
+                    cancels=opt.cancels,
+                    submits=opt.submits,
+                )
                 for opt in outcome.options
             ]
             try:
@@ -1961,12 +2382,18 @@ class MunimOrchestrator:
                     options=wa_options,
                     thread_id=outcome.thread_id,
                     quoted_message_id=quoted_message_id,
+                    multi_select=outcome.multi_select,
                 )
                 await self._record_thread_message(outcome.thread_id, pending.message_id)
             except Exception:
                 logger.exception(
                     "Failed sending WhatsApp confirmation [thread=%s stage=whatsapp]",
                     outcome.thread_id,
+                )
+                self._clear_session(outcome.thread_id)
+                await self._safe_send_to_self(
+                    render_error("internal", None, outcome.language),
+                    quoted_message_id=quoted_message_id,
                 )
             return
 

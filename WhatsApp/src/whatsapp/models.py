@@ -54,12 +54,15 @@ class ConfirmOption:
     id: str
     label: str
     cancels: bool = False
+    submits: bool = False
 
     def __post_init__(self) -> None:
         if not self.id or not self.id.strip():
             raise ValueError("ConfirmOption.id must be non-empty")
         if not self.label or not self.label.strip():
             raise ValueError("ConfirmOption.label must be non-empty")
+        if self.cancels and self.submits:
+            raise ValueError("ConfirmOption cannot set both cancels=True and submits=True")
         object.__setattr__(self, "id", self.id.strip())
         object.__setattr__(self, "label", self.label.strip())
 
@@ -77,6 +80,7 @@ class PendingConfirmation:
     thread_id: str | None = None
     message_id: str | None = None
     expires_at: float | None = None
+    multi_select: bool = False
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,17 @@ class ConfirmationResponse:
     responded_at: float
     thread_id: str | None = None
     raw_message_id: str | None = None
+    selected_option_ids: tuple[str, ...] = ()
+    selected_labels: tuple[str, ...] = ()
+    selected_indices: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.selected_option_ids and self.selected_option_id:
+            object.__setattr__(self, "selected_option_ids", (self.selected_option_id,))
+        if not self.selected_labels and self.selected_label:
+            object.__setattr__(self, "selected_labels", (self.selected_label,))
+        if not self.selected_indices and self.selected_index >= 0:
+            object.__setattr__(self, "selected_indices", (self.selected_index,))
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize into a JSON-compatible dictionary."""
@@ -102,6 +117,9 @@ class ConfirmationResponse:
             "selected_option_id": self.selected_option_id,
             "selected_label": self.selected_label,
             "selected_index": self.selected_index,
+            "selected_option_ids": list(self.selected_option_ids),
+            "selected_labels": list(self.selected_labels),
+            "selected_indices": list(self.selected_indices),
             "source": self.source,
             "raw_message_id": self.raw_message_id,
             "responded_at": self.responded_at,

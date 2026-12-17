@@ -14,6 +14,7 @@ from whatsapp.filters import extract_quoted_message_id
 from whatsapp.models import (
     ConfirmationMode,
     ConfirmationResponse,
+    ConfirmationSource,
     ConfirmOption,
     PendingConfirmation,
 )
@@ -21,10 +22,15 @@ from whatsapp.models import (
 _AFFIRMATIVE_TOKENS = frozenset(
     {"yes", "y", "ok", "okay", "haan", "ha", "confirm", "approve", "approved", "👍", "✅"}
 )
+_MULTI_SUBMIT_TOKENS = _AFFIRMATIVE_TOKENS | frozenset(
+    {"done", "submit", "finish", "finished", "go", "proceed"}
+)
+_ALL_TOKENS = frozenset({"all", "sab", "sabhi", "everything"})
 _NEGATIVE_TOKENS = frozenset(
     {"no", "n", "nahi", "na", "nope", "cancel", "cancelled", "reject", "stop", "👎", "❌"}
 )
 _INDEX_RE = re.compile(r"^#?(\d+)[.)]?$")
+_MULTI_INDEX_SEP_RE = re.compile(r"[\s,;]+")
 
 
 def default_yes_no_options() -> tuple[ConfirmOption, ConfirmOption]:
@@ -55,13 +61,21 @@ def normalize_options(options: Sequence[ConfirmOption] | None) -> tuple[ConfirmO
     return resolved
 
 
-def format_text_confirmation(prompt: str, options: Sequence[ConfirmOption]) -> str:
+def format_text_confirmation(
+    prompt: str,
+    options: Sequence[ConfirmOption],
+    *,
+    multi_select: bool = False,
+) -> str:
     """Format a clear numbered self-chat confirmation prompt for text-reply fallback."""
     lines = [prompt.strip(), ""]
     for idx, option in enumerate(options, start=1):
         lines.append(f"{idx}. {option.label}")
     lines.append("")
-    lines.append("Reply with the option number (e.g. 1).")
+    if multi_select:
+        lines.append("Reply with option numbers (e.g. 1, 3), 'all', or 'cancel'.")
+    else:
+        lines.append("Reply with the option number (e.g. 1).")
     return "\n".join(lines)
 
 
@@ -94,22 +108,10 @@ def _message_ids_match(a: str | None, b: str | None) -> bool:
     return bool(sa and sb and sa == sb)
 
 
-def _match_option_index_from_poll(
-    selected_options: Any,
+def _match_option_entry_index(
+    chosen: Any,
     options: tuple[ConfirmOption, ...],
 ) -> int | None:
-    """Resolve the selected option index from WA-JS ``chat.poll_response.selectedOptions``."""
-    if not isinstance(selected_options, Sequence) or isinstance(selected_options, (str, bytes)):
-        return None
-
-    # WA-JS emits a sparse array indexed by localId (so JSON contains None holes).
-    active_entries = [entry for entry in selected_options if entry is not None]
-    if not active_entries:
-        return None
-
-    # For single-select polls there is 1 active entry; take the last if multiple were toggled.
-    chosen = active_entries[-1]
-
     if isinstance(chosen, Mapping):
         name = chosen.get("name")
         local_id = chosen.get("localId")
@@ -137,6 +139,73 @@ def _match_option_index_from_poll(
     return None
 
 
+def _match_option_index_from_poll(
+    selected_options: Any,
+    options: tuple[ConfirmOption, ...],
+) -> int | None:
+    """Resolve the selected option index from WA-JS ``chat.poll_response.selectedOptions``."""
+    if not isinstance(selected_options, Sequence) or isinstance(selected_options, (str, bytes)):
+        return None
+
+    # WA-JS emits a sparse array indexed by localId (so JSON contains None holes).
+    active_entries = [entry for entry in selected_options if entry is not None]
+    if not active_entries:
+        return None
+
+    # For single-select polls there is 1 active entry; take the last if multiple were toggled.
+    return _match_option_entry_index(active_entries[-1], options)
+
+
+def _match_option_indices_from_poll(
+    selected_options: Any,
+    options: tuple[ConfirmOption, ...],
+) -> tuple[int, ...]:
+    """Resolve all active option indices from WA-JS ``chat.poll_response.selectedOptions``."""
+    if not isinstance(selected_options, Sequence) or isinstance(selected_options, (str, bytes)):
+        return ()
+
+    matched: list[int] = []
+    seen: set[int] = set()
+    for entry in selected_options:
+        if entry is None:
+            continue
+        idx = _match_option_entry_index(entry, options)
+        if idx is not None and idx not in seen:
+            seen.add(idx)
+            matched.append(idx)
+    matched.sort()
+    return tuple(matched)
+
+
+def _build_multi_response(
+    pending: PendingConfirmation,
+    chosen_indices: Sequence[int],
+    *,
+    approved: bool,
+    source: ConfirmationSource,
+    raw_message_id: str | None,
+    responded_at: float,
+) -> ConfirmationResponse:
+    ordered = tuple(dict.fromkeys(chosen_indices))
+    chosen_options = tuple(pending.options[i] for i in ordered)
+    ids = tuple(opt.id for opt in chosen_options)
+    labels = tuple(opt.label for opt in chosen_options)
+    return ConfirmationResponse(
+        confirmation_id=pending.confirmation_id,
+        thread_id=pending.thread_id,
+        approved=approved,
+        selected_option_id=ids[0],
+        selected_label=", ".join(labels),
+        selected_index=ordered[0],
+        selected_option_ids=ids,
+        selected_labels=labels,
+        selected_indices=ordered,
+        source=source,
+        raw_message_id=raw_message_id,
+        responded_at=responded_at,
+    )
+
+
 def parse_poll_response(
     event: Mapping[str, Any],
     pending: PendingConfirmation,
@@ -151,17 +220,50 @@ def parse_poll_response(
     if not _message_ids_match(parent_id, pending.message_id):
         return None
 
-    selected_idx = _match_option_index_from_poll(event.get("selectedOptions"), pending.options)
-    if selected_idx is None:
-        return None
-
-    option = pending.options[selected_idx]
     raw_ts = event.get("timestamp")
     if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
         responded_at = float(raw_ts) / 1000.0 if raw_ts > 1e12 else float(raw_ts)
     else:
         responded_at = time.time()
 
+    if pending.multi_select:
+        indices = _match_option_indices_from_poll(event.get("selectedOptions"), pending.options)
+        if not indices:
+            return None
+
+        cancel_indices = [i for i in indices if pending.options[i].cancels]
+        if cancel_indices:
+            return _build_multi_response(
+                pending,
+                [cancel_indices[0]],
+                approved=False,
+                source="poll",
+                raw_message_id=parent_id,
+                responded_at=responded_at,
+            )
+
+        has_submit = any(pending.options[i].submits for i in indices)
+        item_indices = [
+            i
+            for i in indices
+            if not pending.options[i].cancels and not pending.options[i].submits
+        ]
+        if has_submit and item_indices:
+            return _build_multi_response(
+                pending,
+                item_indices,
+                approved=True,
+                source="poll",
+                raw_message_id=parent_id,
+                responded_at=responded_at,
+            )
+        return None
+
+    selected_idx = _match_option_index_from_poll(event.get("selectedOptions"), pending.options)
+    if selected_idx is None:
+        return None
+
+    option = pending.options[selected_idx]
     return ConfirmationResponse(
         confirmation_id=pending.confirmation_id,
         thread_id=pending.thread_id,
@@ -179,6 +281,7 @@ def parse_text_reply(
     body: str,
     pending: PendingConfirmation,
     *,
+    selected_indices: Sequence[int] = (),
     raw_message_id: str | None = None,
     responded_at: float | None = None,
 ) -> ConfirmationResponse | None:
@@ -189,8 +292,135 @@ def parse_text_reply(
     if not cleaned:
         return None
 
-    selected_idx: int | None = None
+    ts = time.time() if responded_at is None else responded_at
     lowered = cleaned.casefold()
+
+    if pending.multi_select:
+        prior_items = tuple(
+            dict.fromkeys(
+                i
+                for i in selected_indices
+                if 0 <= i < len(pending.options)
+                and not pending.options[i].cancels
+                and not pending.options[i].submits
+            )
+        )
+        cancelling = [i for i, opt in enumerate(pending.options) if opt.cancels]
+        submitting = [i for i, opt in enumerate(pending.options) if opt.submits]
+        item_all = [
+            i for i, opt in enumerate(pending.options) if not opt.cancels and not opt.submits
+        ]
+
+        # 1. Explicit cancel token or exact cancel option match
+        if cancelling and (
+            lowered in _NEGATIVE_TOKENS
+            or any(
+                lowered in {pending.options[i].label.casefold(), pending.options[i].id.casefold()}
+                for i in cancelling
+            )
+        ):
+            return _build_multi_response(
+                pending,
+                [cancelling[0]],
+                approved=False,
+                source="text",
+                raw_message_id=raw_message_id,
+                responded_at=ts,
+            )
+
+        # 2. Submit/confirm message to finalize options already ticked in the poll
+        if lowered in _MULTI_SUBMIT_TOKENS or any(
+            lowered in {pending.options[i].label.casefold(), pending.options[i].id.casefold()}
+            for i in submitting
+        ):
+            if prior_items:
+                return _build_multi_response(
+                    pending,
+                    prior_items,
+                    approved=True,
+                    source="text",
+                    raw_message_id=raw_message_id,
+                    responded_at=ts,
+                )
+            return None
+
+        # 3. "all" / "sab" shortcut selects every item option
+        if lowered in _ALL_TOKENS and item_all:
+            return _build_multi_response(
+                pending,
+                item_all,
+                approved=True,
+                source="text",
+                raw_message_id=raw_message_id,
+                responded_at=ts,
+            )
+
+        # 4. One or more 1-based option numbers (e.g. "1, 3", "1 2", "#2")
+        tokens = [tok for tok in _MULTI_INDEX_SEP_RE.split(cleaned) if tok]
+        if tokens and all(_INDEX_RE.match(tok) for tok in tokens):
+            parsed: list[int] = []
+            valid = True
+            for tok in tokens:
+                m = _INDEX_RE.match(tok)
+                assert m is not None
+                idx = int(m.group(1)) - 1
+                if not (0 <= idx < len(pending.options)):
+                    valid = False
+                    break
+                if idx not in parsed:
+                    parsed.append(idx)
+            if valid and parsed:
+                cancel_hits = [i for i in parsed if pending.options[i].cancels]
+                if cancel_hits:
+                    return _build_multi_response(
+                        pending,
+                        [cancel_hits[0]],
+                        approved=False,
+                        source="text",
+                        raw_message_id=raw_message_id,
+                        responded_at=ts,
+                    )
+                item_hits = [
+                    i
+                    for i in parsed
+                    if not pending.options[i].cancels and not pending.options[i].submits
+                ]
+                if item_hits:
+                    return _build_multi_response(
+                        pending,
+                        item_hits,
+                        approved=True,
+                        source="text",
+                        raw_message_id=raw_message_id,
+                        responded_at=ts,
+                    )
+                if any(pending.options[i].submits for i in parsed) and prior_items:
+                    return _build_multi_response(
+                        pending,
+                        prior_items,
+                        approved=True,
+                        source="text",
+                        raw_message_id=raw_message_id,
+                        responded_at=ts,
+                    )
+                return None
+
+        # 5. Exact item option label or id match
+        for idx in item_all:
+            opt = pending.options[idx]
+            if lowered in {opt.label.casefold(), opt.id.casefold()}:
+                return _build_multi_response(
+                    pending,
+                    [idx],
+                    approved=True,
+                    source="text",
+                    raw_message_id=raw_message_id,
+                    responded_at=ts,
+                )
+
+        return None
+
+    selected_idx: int | None = None
 
     # 1. Exact 1-based numeric choice ("1", "2", "#1", "1.")
     match = _INDEX_RE.match(cleaned)
@@ -229,7 +459,7 @@ def parse_text_reply(
         selected_index=selected_idx,
         source="text",
         raw_message_id=raw_message_id,
-        responded_at=time.time() if responded_at is None else responded_at,
+        responded_at=ts,
     )
 
 
@@ -240,6 +470,7 @@ class ConfirmationManager:
         self._by_id: dict[str, PendingConfirmation] = {}
         self._by_message_id: dict[str, str] = {}
         self._futures: dict[str, asyncio.Future[ConfirmationResponse]] = {}
+        self._multi_selections: dict[str, tuple[int, ...]] = {}
 
     def _prune_expired(self, now: float | None = None) -> None:
         current = time.time() if now is None else now
@@ -252,6 +483,7 @@ class ConfirmationManager:
             item = self._by_id.pop(cid, None)
             if item and item.message_id:
                 self._by_message_id.pop(item.message_id, None)
+            self._multi_selections.pop(cid, None)
             future = self._futures.pop(cid, None)
             if future is not None and not future.done():
                 future.set_exception(
@@ -268,6 +500,11 @@ class ConfirmationManager:
         self._prune_expired()
         return self._by_id.get(confirmation_id)
 
+    def get_multi_selection(self, confirmation_id: str) -> tuple[int, ...]:
+        """Return currently toggled item option indices for a multi-select confirmation."""
+        self._prune_expired()
+        return self._multi_selections.get(confirmation_id, ())
+
     def register(
         self,
         *,
@@ -279,6 +516,7 @@ class ConfirmationManager:
         thread_id: str | None = None,
         confirmation_id: str | None = None,
         timeout_seconds: float | None = None,
+        multi_select: bool = False,
     ) -> PendingConfirmation:
         """Register a newly dispatched confirmation prompt."""
         self._prune_expired()
@@ -298,16 +536,20 @@ class ConfirmationManager:
             thread_id=thread_id,
             message_id=message_id,
             expires_at=expires_at,
+            multi_select=multi_select,
         )
         self._by_id[cid] = pending
         if message_id:
             self._by_message_id[message_id] = cid
+        if multi_select:
+            self._multi_selections[cid] = ()
         return pending
 
     def _complete(self, pending: PendingConfirmation, response: ConfirmationResponse) -> None:
         self._by_id.pop(pending.confirmation_id, None)
         if pending.message_id:
             self._by_message_id.pop(pending.message_id, None)
+        self._multi_selections.pop(pending.confirmation_id, None)
         future = self._futures.pop(pending.confirmation_id, None)
         if future is not None and not future.done():
             future.set_result(response)
@@ -319,6 +561,7 @@ class ConfirmationManager:
             return False
         if item.message_id:
             self._by_message_id.pop(item.message_id, None)
+        self._multi_selections.pop(confirmation_id, None)
         future = self._futures.pop(confirmation_id, None)
         if future is not None and not future.done():
             future.set_exception(ConfirmationError(f"Confirmation {confirmation_id} was cancelled"))
@@ -357,6 +600,15 @@ class ConfirmationManager:
         pending = self._by_id.get(cid)
         if pending is None:
             return None
+
+        if pending.multi_select:
+            indices = _match_option_indices_from_poll(event.get("selectedOptions"), pending.options)
+            item_indices = tuple(
+                i
+                for i in indices
+                if not pending.options[i].cancels and not pending.options[i].submits
+            )
+            self._multi_selections[pending.confirmation_id] = item_indices
 
         response = parse_poll_response(event, pending)
         if response is None:
@@ -410,6 +662,7 @@ class ConfirmationManager:
             response = parse_text_reply(
                 body,
                 pending,
+                selected_indices=self._multi_selections.get(pending.confirmation_id, ()),
                 raw_message_id=raw_msg_id,
                 responded_at=responded_at,
             )
@@ -449,6 +702,7 @@ class ConfirmationManager:
             self._by_id.pop(confirmation_id, None)
             if pending.message_id:
                 self._by_message_id.pop(pending.message_id, None)
+            self._multi_selections.pop(confirmation_id, None)
             self._futures.pop(confirmation_id, None)
             raise ConfirmationTimeoutError(
                 f"Confirmation {confirmation_id} timed out after {effective_timeout}s"
