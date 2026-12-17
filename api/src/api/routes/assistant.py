@@ -137,6 +137,16 @@ async def submit_phone_reply(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
+@router.post("/threads/{thread_id}/undo", response_model=TurnOutcomeDTO)
+async def request_undo_thread(
+    thread_id: str,
+    request: Request,
+) -> TurnOutcomeDTO:
+    """Request confirmation to cleanly undo all ledger transactions recorded by ``thread_id``."""
+    orchestrator = request.app.state.orchestrator
+    return await orchestrator.request_undo_thread(thread_id)
+
+
 @router.get("/sessions/pending", response_model=list[PendingSessionDTO])
 def list_pending_sessions(request: Request) -> list[PendingSessionDTO]:
     orchestrator = request.app.state.orchestrator

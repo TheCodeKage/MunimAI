@@ -127,3 +127,102 @@ def test_overdue_candidates_and_settings_persistence(ledger_db: LedgerDatabase) 
     assert ledger_db.get_setting("language_preference") == "en"
     ledger_db.set_setting("language_preference", "hinglish")
     assert ledger_db.get_setting("language_preference") == "hinglish"
+
+
+def test_thread_message_mapping_and_clean_hard_delete_undo(ledger_db: LedgerDatabase) -> None:
+    vishnu = ledger_db.create_user(name="Vishnu", phone_number="+919888877777")
+
+    # Record two separate threads on the same customer
+    tx1, u1 = ledger_db.add_loan(
+        user_id=vishnu.id,
+        amount=500,
+        reason="groceries",
+        thread_id="wa_t1",
+    )
+    assert tx1.thread_id == "wa_t1"
+    assert u1.balance == 500.0
+
+    tx2, u2 = ledger_db.add_loan(
+        user_id=vishnu.id,
+        amount=200,
+        reason="milk",
+        thread_id="wa_t2",
+    )
+    assert u2.balance == 700.0
+
+    # Register multiple message IDs belonging to wa_t1 (voice note + bot reply)
+    ledger_db.register_thread_message(
+        thread_id="wa_t1",
+        message_id="true_777888999@lid_VN100_out",
+    )
+    ledger_db.register_thread_message(
+        thread_id="wa_t1",
+        message_id="true_919876543210@c.us_BOT200",
+    )
+
+    # Resolves by exact ID, alternate JID/LID with same stanza, or bare stanza token
+    assert ledger_db.resolve_thread_by_message_id("true_777888999@lid_VN100_out") == "wa_t1"
+    assert ledger_db.resolve_thread_by_message_id("true_919876543210@c.us_VN100") == "wa_t1"
+    assert ledger_db.resolve_thread_by_message_id("BOT200") == "wa_t1"
+
+    # Undo wa_t1 -> hard-deletes tx1, reverts balance from 700 -> 200, preserves tx2, removes thread_messages
+    undone = ledger_db.undo_thread("wa_t1")
+    assert len(undone.reverted_transactions) == 1
+    assert undone.reverted_transactions[0].id == tx1.id
+    assert len(undone.updated_users) == 1
+    assert undone.updated_users[0].balance == 200.0
+
+    # Verify zero trace of tx1 or wa_t1 remains in DB
+    remaining = ledger_db.get_records(user_id=vishnu.id)
+    assert [r.id for r in remaining] == [tx2.id]
+    assert ledger_db.get_transactions_for_thread("wa_t1") == []
+    assert ledger_db.resolve_thread_by_message_id("true_777888999@lid_VN100_out") is None
+    assert ledger_db.resolve_thread_by_message_id("BOT200") is None
+
+    # Second undo is an idempotent no-op
+    again = ledger_db.undo_thread("wa_t1")
+    assert again.reverted_transactions == ()
+    assert ledger_db.get_user(vishnu.id).balance == 200.0  # type: ignore[union-attr]
+
+
+def test_legacy_sqlite_database_auto_migrates_thread_id_column(tmp_path) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_file)
+    conn.executescript(
+        """
+        CREATE TABLE users (
+            id VARCHAR(64) PRIMARY KEY,
+            name VARCHAR(160) NOT NULL,
+            normalized_name VARCHAR(160) NOT NULL,
+            balance FLOAT NOT NULL DEFAULT 0.0,
+            phone_number VARCHAR(32) UNIQUE,
+            created_at DATETIME NOT NULL,
+            updated_at DATETIME NOT NULL
+        );
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            amount_delta FLOAT NOT NULL,
+            reason TEXT,
+            occurred_at DATETIME NOT NULL,
+            created_at DATETIME NOT NULL
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    # Opening with LedgerDatabase should auto-add thread_id column and thread_messages table
+    migrated_db = LedgerDatabase(db_file)
+    try:
+        u = migrated_db.create_user(name="Legacy User")
+        tx, _ = migrated_db.add_loan(user_id=u.id, amount=150, thread_id="migrated_t1")
+        assert tx.thread_id == "migrated_t1"
+        res = migrated_db.undo_thread("migrated_t1")
+        assert len(res.reverted_transactions) == 1
+        assert migrated_db.get_user(u.id).balance == 0.0  # type: ignore[union-attr]
+        assert migrated_db.get_records(user_id=u.id) == []
+    finally:
+        migrated_db.close()

@@ -31,6 +31,7 @@ from whatsapp.exceptions import (
 )
 from whatsapp.filters import (
     extract_message_id,
+    extract_quoted_message_id,
     extract_self_ids,
     is_self_message,
     is_self_voice_note,
@@ -1022,12 +1023,7 @@ class WhatsAppClient:
                     if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool)
                     else None
                 )
-                raw_quoted = message.get("quotedMsgId")
-                quoted_id = (
-                    str(raw_quoted.get("_serialized") or "").strip() or None
-                    if isinstance(raw_quoted, Mapping)
-                    else (str(raw_quoted).strip() or None if isinstance(raw_quoted, str) else None)
-                )
+                quoted_id = extract_quoted_message_id(message)
                 raw_chat = message.get("chatId") or message.get("to") or message.get("from")
                 chat_id = (
                     normalize_jid(raw_chat)

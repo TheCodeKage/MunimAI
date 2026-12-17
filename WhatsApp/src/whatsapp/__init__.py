@@ -39,6 +39,7 @@ from whatsapp.exceptions import (
 )
 from whatsapp.filters import (
     extract_message_id,
+    extract_quoted_message_id,
     extract_self_ids,
     is_self_message,
     is_self_voice_note,
@@ -109,6 +110,7 @@ __all__ = [
     "default_yes_no_options",
     "extension_for_mimetype",
     "extract_message_id",
+    "extract_quoted_message_id",
     "extract_self_ids",
     "format_text_confirmation",
     "is_self_message",

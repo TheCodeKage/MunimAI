@@ -431,3 +431,60 @@ async def test_client_text_message_callback_and_contact_search(tmp_path: Path) -
         assert contacts[0].name == "Ramesh Verma"
         assert contacts[0].phone_number == "+919800011111"
         assert contacts[0].is_my_contact is True
+
+
+@pytest.mark.asyncio
+async def test_client_extracts_quoted_message_id_variants_for_swipe_reply(tmp_path: Path) -> None:
+    fake = _FakeWPPClient()
+    texts: list[Any] = []
+    wa = WhatsAppClient(
+        WhatsAppConfig(audio_dir=tmp_path / "audio", webhook_url=None),
+        on_text_message=texts.append,
+        client=fake,
+    )
+    async with wa:
+        # 1. Direct string quotedMsgId
+        await fake.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_U1",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "undo",
+                "quotedMsgId": "true_919876543210@c.us_ORIG1",
+            },
+        )
+        # 2. Nested quotedMsg.id dict
+        await fake.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_U2",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "undo",
+                "quotedMsg": {"id": {"_serialized": "true_777888999@lid_ORIG2_out"}},
+            },
+        )
+        # 3. Bare quotedStanzaID fallback inside _data
+        await fake.events.emit(
+            "onAnyMessage",
+            {
+                "id": "true_919876543210@c.us_U3",
+                "from": "919876543210@c.us",
+                "to": "919876543210@c.us",
+                "fromMe": True,
+                "type": "chat",
+                "body": "undo",
+                "_data": {"quotedStanzaID": "STANZA_ORIG3"},
+            },
+        )
+
+    assert [t.quoted_message_id for t in texts] == [
+        "true_919876543210@c.us_ORIG1",
+        "true_777888999@lid_ORIG2_out",
+        "STANZA_ORIG3",
+    ]

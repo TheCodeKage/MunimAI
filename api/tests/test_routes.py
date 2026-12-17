@@ -153,3 +153,25 @@ def test_whatsapp_contact_import_and_voice_upload_and_add_user_http_flow(tmp_pat
         assert done["status"] == "completed"
         assert "Added new customer Ramesh" in done["response_text"]
         assert "₹250" in done["response_text"]
+
+        # Request undo via HTTP -> requires confirmation -> confirm -> hard-deletes ₹250 while keeping Ramesh
+        undo_req = client.post("/api/v1/threads/http-thread-1/undo")
+        assert undo_req.status_code == 200
+        undo_body = undo_req.json()
+        assert undo_body["status"] == "needs_confirmation"
+        undo_tid = undo_body["thread_id"]
+
+        undo_confirm = client.post(
+            f"/api/v1/confirmations/{undo_tid}",
+            json={"approved": True, "selected_option_id": "confirm"},
+        )
+        assert undo_confirm.status_code == 200
+        assert undo_confirm.json()["status"] == "completed"
+        assert "Undo" in undo_confirm.json()["response_text"]
+        assert "₹250" in undo_confirm.json()["response_text"]
+
+        users_after = client.get("/api/v1/users").json()["users"]
+        ramesh = next(u for u in users_after if u["name"] == "Ramesh")
+        assert ramesh["balance"] == 0.0
+        recs_after = client.get(f"/api/v1/users/{ramesh['user_id']}/records").json()
+        assert recs_after["count"] == 0

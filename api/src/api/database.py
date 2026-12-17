@@ -13,7 +13,22 @@ from typing import Any
 import phonenumbers
 from phonenumbers import NumberParseException, PhoneNumberFormat
 from rapidfuzz import fuzz
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, create_engine, event, func, select
+from sqlalchemy import (
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    delete,
+    event,
+    func,
+    inspect,
+    select,
+    text,
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
@@ -84,10 +99,26 @@ class TransactionORM(Base):
     )
     amount_delta: Mapped[float] = mapped_column(Float, nullable=False)
     reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
     user: Mapped[UserORM] = relationship(back_populates="transactions")
+
+
+class ThreadMessageORM(Base):
+    """Maps WhatsApp message IDs (and stanza IDs) belonging to a workflow thread."""
+
+    __tablename__ = "thread_messages"
+    __table_args__ = (
+        Index("idx_thread_messages_thread_id", "thread_id"),
+        Index("idx_thread_messages_stanza_id", "stanza_id"),
+    )
+
+    message_id: Mapped[str] = mapped_column(String(256), primary_key=True)
+    stanza_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    thread_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class AppSettingORM(Base):
@@ -138,9 +169,10 @@ class TransactionRecord:
     reason: str | None
     occurred_at: datetime
     created_at: datetime
+    thread_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "user_id": self.user_id,
             "user_name": self.user_name,
@@ -148,6 +180,26 @@ class TransactionRecord:
             "reason": self.reason,
             "occurred_at": self.occurred_at.isoformat(),
             "created_at": self.created_at.isoformat(),
+        }
+        if self.thread_id is not None:
+            payload["thread_id"] = self.thread_id
+        return payload
+
+
+@dataclass(frozen=True)
+class UndoThreadResult:
+    """Immutable result of atomically reverting all transactions recorded by a thread."""
+
+    thread_id: str
+    reverted_transactions: tuple[TransactionRecord, ...]
+    updated_users: tuple[UserRecord, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "thread_id": self.thread_id,
+            "reverted_count": len(self.reverted_transactions),
+            "reverted_transactions": [tx.to_dict() for tx in self.reverted_transactions],
+            "updated_users": [u.to_dict() for u in self.updated_users],
         }
 
 
@@ -191,6 +243,25 @@ def normalize_phone_number(
     if len(e164.lstrip("+")) < 7:
         raise ValueError(f"Invalid phone number {phone!r}: too short.")
     return e164
+
+
+def extract_whatsapp_stanza_id(message_id: str | None) -> str | None:
+    """Extract the unique stanza token from a WhatsApp key like ``true_<jid>_<stanza>[_out]``."""
+    if not message_id:
+        return None
+    cleaned = message_id.strip()
+    if not cleaned:
+        return None
+    parts = cleaned.split("_", 2)
+    if len(parts) < 3 or "@" not in parts[1] or not parts[2]:
+        return None
+    stanza = parts[2]
+    if stanza.endswith("_out"):
+        stanza = stanza[:-4]
+    # Strip trailing participant JID suffix if present (e.g. ``<stanza>_12345@lid``)
+    if "_" in stanza and "@" in stanza.rsplit("_", 1)[-1]:
+        stanza = stanza.rsplit("_", 1)[0]
+    return stanza or None
 
 
 def _ensure_utc(value: datetime | None) -> datetime:
@@ -272,9 +343,27 @@ class LedgerDatabase:
         return self._engine
 
     def initialize(self) -> None:
-        """Create ORM tables and indexes idempotently."""
+        """Create ORM tables and indexes idempotently, applying lightweight column migrations."""
         Base.metadata.create_all(self._engine)
+        self._apply_migrations()
         logger.info("Initialized SQLAlchemy ledger database at %s", self._db_path_str)
+
+    def _apply_migrations(self) -> None:
+        """Ensure newly added columns/indexes exist on pre-existing SQLite databases."""
+        inspector = inspect(self._engine)
+        if not inspector.has_table("transactions"):
+            return
+        existing_cols = {col["name"] for col in inspector.get_columns("transactions")}
+        if "thread_id" not in existing_cols:
+            with self._engine.begin() as conn:
+                conn.execute(text("ALTER TABLE transactions ADD COLUMN thread_id VARCHAR(128)"))
+                conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_transactions_thread_id "
+                        "ON transactions (thread_id)"
+                    )
+                )
+            logger.info("Migrated transactions table: added thread_id column and index")
 
     def close(self) -> None:
         """Dispose the SQLAlchemy engine and connection pool."""
@@ -416,6 +505,7 @@ class LedgerDatabase:
         amount_delta: float,
         reason: str | None = None,
         occurred_at: datetime | None = None,
+        thread_id: str | None = None,
     ) -> tuple[TransactionRecord, UserRecord]:
         """Atomically record a transaction and update the user's running balance."""
         delta = round(float(amount_delta), 2)
@@ -423,6 +513,9 @@ class LedgerDatabase:
             raise ValueError("Transaction amount_delta must be non-zero.")
 
         cleaned_reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        cleaned_thread_id = (
+            thread_id.strip() if isinstance(thread_id, str) and thread_id.strip() else None
+        )
         occurred_dt = _ensure_utc(occurred_at)
         now = _ensure_utc(None)
 
@@ -438,6 +531,7 @@ class LedgerDatabase:
                 user_id=user_id,
                 amount_delta=delta,
                 reason=cleaned_reason,
+                thread_id=cleaned_thread_id,
                 occurred_at=occurred_dt,
                 created_at=now,
             )
@@ -448,11 +542,12 @@ class LedgerDatabase:
             tx_rec = self._to_tx_record(orm_tx, user_name=orm_user.name)
 
         logger.info(
-            "Recorded transaction id=%d user_id=%s delta=%.2f new_balance=%.2f reason=%r",
+            "Recorded transaction id=%d user_id=%s delta=%.2f new_balance=%.2f thread_id=%s reason=%r",
             tx_rec.id,
             user_id,
             delta,
             user_rec.balance,
+            cleaned_thread_id,
             cleaned_reason,
         )
         return tx_rec, user_rec
@@ -464,6 +559,7 @@ class LedgerDatabase:
         amount: float,
         reason: str | None = None,
         occurred_at: datetime | None = None,
+        thread_id: str | None = None,
     ) -> tuple[TransactionRecord, UserRecord]:
         if amount <= 0:
             raise ValueError("Loan amount must be positive.")
@@ -472,6 +568,7 @@ class LedgerDatabase:
             amount_delta=abs(float(amount)),
             reason=reason,
             occurred_at=occurred_at,
+            thread_id=thread_id,
         )
 
     def remove_loan(
@@ -481,6 +578,7 @@ class LedgerDatabase:
         amount: float,
         reason: str | None = None,
         occurred_at: datetime | None = None,
+        thread_id: str | None = None,
     ) -> tuple[TransactionRecord, UserRecord]:
         if amount <= 0:
             raise ValueError("Repayment/removal amount must be positive.")
@@ -489,6 +587,168 @@ class LedgerDatabase:
             amount_delta=-abs(float(amount)),
             reason=reason,
             occurred_at=occurred_at,
+            thread_id=thread_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Thread-Message Tracking & Clean Transaction Undo
+    # ------------------------------------------------------------------
+
+    def register_thread_message(
+        self,
+        *,
+        thread_id: str | None,
+        message_id: str | None,
+    ) -> None:
+        """Persist a WhatsApp message ID (and its stanza ID) as belonging to ``thread_id``."""
+        cleaned_thread = thread_id.strip() if isinstance(thread_id, str) else ""
+        cleaned_msg = message_id.strip() if isinstance(message_id, str) else ""
+        if not cleaned_thread or not cleaned_msg:
+            return
+
+        stanza_id = extract_whatsapp_stanza_id(cleaned_msg)
+        now = _ensure_utc(None)
+        with self._session_factory.begin() as session:
+            existing = session.get(ThreadMessageORM, cleaned_msg)
+            if existing is None:
+                session.add(
+                    ThreadMessageORM(
+                        message_id=cleaned_msg,
+                        stanza_id=stanza_id,
+                        thread_id=cleaned_thread,
+                        created_at=now,
+                    )
+                )
+            else:
+                existing.thread_id = cleaned_thread
+                existing.stanza_id = stanza_id
+
+    def resolve_thread_by_message_id(self, message_id: str | None) -> str | None:
+        """Look up the ``thread_id`` associated with a WhatsApp message ID or stanza token."""
+        if not isinstance(message_id, str):
+            return None
+        cleaned = message_id.strip()
+        if not cleaned:
+            return None
+
+        with self._session_factory() as session:
+            direct = session.get(ThreadMessageORM, cleaned)
+            if direct is not None:
+                return direct.thread_id
+
+            stanza = extract_whatsapp_stanza_id(cleaned)
+            # Some WhatsApp Web payloads expose only the bare stanza token (quotedStanzaID).
+            candidate_stanza = stanza or (cleaned if "@" not in cleaned else None)
+            if candidate_stanza:
+                stmt = (
+                    select(ThreadMessageORM.thread_id)
+                    .where(ThreadMessageORM.stanza_id == candidate_stanza)
+                    .order_by(ThreadMessageORM.created_at.desc())
+                    .limit(1)
+                )
+                matched = session.scalar(stmt)
+                if matched:
+                    return matched
+        return None
+
+    def delete_thread_messages(self, thread_id: str) -> int:
+        """Remove all persisted WhatsApp message mappings for ``thread_id``."""
+        cleaned = thread_id.strip()
+        if not cleaned:
+            return 0
+        with self._session_factory.begin() as session:
+            result = session.execute(
+                delete(ThreadMessageORM).where(ThreadMessageORM.thread_id == cleaned)
+            )
+            return int(result.rowcount or 0)
+
+    def get_transactions_for_thread(self, thread_id: str) -> list[TransactionRecord]:
+        """Return all ledger transactions recorded under ``thread_id`` in chronological order."""
+        cleaned = thread_id.strip()
+        if not cleaned:
+            return []
+        stmt = (
+            select(TransactionORM, UserORM.name)
+            .join(UserORM, TransactionORM.user_id == UserORM.id)
+            .where(TransactionORM.thread_id == cleaned)
+            .order_by(TransactionORM.id.asc())
+        )
+        with self._session_factory() as session:
+            rows = session.execute(stmt).all()
+            return [self._to_tx_record(tx, user_name=uname) for tx, uname in rows]
+
+    def undo_thread(
+        self,
+        thread_id: str,
+        *,
+        delete_thread_messages: bool = True,
+    ) -> UndoThreadResult:
+        """Atomically revert balances and hard-delete all transactions created by ``thread_id``.
+
+        Leaves no compensating entries or soft-delete tombstones in the database.
+        """
+        cleaned = thread_id.strip()
+        if not cleaned:
+            return UndoThreadResult(thread_id="", reverted_transactions=(), updated_users=())
+
+        now = _ensure_utc(None)
+        with self._session_factory.begin() as session:
+            tx_stmt = (
+                select(TransactionORM)
+                .where(TransactionORM.thread_id == cleaned)
+                .order_by(TransactionORM.id.asc())
+            )
+            orm_txs = list(session.scalars(tx_stmt).all())
+            if not orm_txs:
+                return UndoThreadResult(
+                    thread_id=cleaned,
+                    reverted_transactions=(),
+                    updated_users=(),
+                )
+
+            deltas_by_user: dict[str, float] = {}
+            users_by_id: dict[str, UserORM] = {}
+            reverted: list[TransactionRecord] = []
+
+            for orm_tx in orm_txs:
+                orm_user = users_by_id.get(orm_tx.user_id)
+                if orm_user is None:
+                    orm_user = session.get(UserORM, orm_tx.user_id)
+                    if orm_user is not None:
+                        users_by_id[orm_tx.user_id] = orm_user
+                user_name = orm_user.name if orm_user is not None else orm_tx.user_id
+                reverted.append(self._to_tx_record(orm_tx, user_name=user_name))
+                deltas_by_user[orm_tx.user_id] = round(
+                    deltas_by_user.get(orm_tx.user_id, 0.0) + float(orm_tx.amount_delta),
+                    2,
+                )
+                session.delete(orm_tx)
+
+            updated_users: list[UserRecord] = []
+            for uid, total_delta in deltas_by_user.items():
+                orm_user = users_by_id.get(uid)
+                if orm_user is None:
+                    continue
+                orm_user.balance = round(float(orm_user.balance) - total_delta, 2)
+                orm_user.updated_at = now
+                session.flush()
+                updated_users.append(self._to_user_record(orm_user))
+
+            if delete_thread_messages:
+                session.execute(
+                    delete(ThreadMessageORM).where(ThreadMessageORM.thread_id == cleaned)
+                )
+
+        logger.info(
+            "Undid thread_id=%s reverted_txs=%d updated_users=%d",
+            cleaned,
+            len(reverted),
+            len(updated_users),
+        )
+        return UndoThreadResult(
+            thread_id=cleaned,
+            reverted_transactions=tuple(reverted),
+            updated_users=tuple(updated_users),
         )
 
     def get_records(
@@ -679,4 +939,5 @@ class LedgerDatabase:
             reason=orm_tx.reason,
             occurred_at=_ensure_utc(orm_tx.occurred_at),
             created_at=_ensure_utc(orm_tx.created_at),
+            thread_id=orm_tx.thread_id,
         )

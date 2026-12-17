@@ -17,13 +17,17 @@ from api.messages import render_customer_reminder
 
 logger = logging.getLogger(__name__)
 
-# Active turn & reminder languages propagated into synchronous tool invocations.
+# Active turn language, reminder language & thread_id propagated into synchronous tool invocations.
 current_turn_language: contextvars.ContextVar[ResponseLanguage] = contextvars.ContextVar(
     "current_turn_language",
     default=ResponseLanguage.HINGLISH,
 )
 current_reminder_language: contextvars.ContextVar[ResponseLanguage | None] = contextvars.ContextVar(
     "current_reminder_language",
+    default=None,
+)
+current_thread_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "current_thread_id",
     default=None,
 )
 
@@ -97,6 +101,7 @@ def build_agent_tools(
             amount=amount,
             reason=reason,
             occurred_at=occurred_at,
+            thread_id=current_thread_id.get(),
         )
         return {
             "transaction_id": tx.id,
@@ -121,6 +126,7 @@ def build_agent_tools(
             amount=amount,
             reason=reason,
             occurred_at=occurred_at,
+            thread_id=current_thread_id.get(),
         )
         return {
             "transaction_id": tx.id,

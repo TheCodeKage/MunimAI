@@ -70,6 +70,44 @@ def extract_message_id(message: Mapping[str, Any]) -> str | None:
     return None
 
 
+def extract_quoted_message_id(message: Mapping[str, Any]) -> str | None:
+    """Extract the quoted (replied-to) message ID or stanza token from a WPP_Whatsapp message."""
+    raw_quoted = message.get("quotedMsgId")
+    if isinstance(raw_quoted, str) and raw_quoted.strip():
+        return raw_quoted.strip()
+    if isinstance(raw_quoted, Mapping):
+        serialized = raw_quoted.get("_serialized")
+        if isinstance(serialized, str) and serialized.strip():
+            return serialized.strip()
+        nested = extract_message_id(raw_quoted)
+        if nested:
+            return nested
+
+    quoted_msg = message.get("quotedMsg")
+    if isinstance(quoted_msg, Mapping):
+        nested = extract_message_id(quoted_msg)
+        if nested:
+            return nested
+
+    for key in ("quotedStanzaID", "quotedStanzaId"):
+        stanza = message.get(key)
+        if isinstance(stanza, str) and stanza.strip():
+            return stanza.strip()
+
+    data_block = message.get("_data")
+    if isinstance(data_block, Mapping):
+        for key in ("quotedMsgId", "quotedStanzaID", "quotedStanzaId"):
+            val = data_block.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, Mapping):
+                serialized = val.get("_serialized")
+                if isinstance(serialized, str) and serialized.strip():
+                    return serialized.strip()
+
+    return None
+
+
 def extract_self_ids(
     *,
     wid: Any = None,

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from whatsapp.exceptions import ConfirmationError, ConfirmationTimeoutError
+from whatsapp.filters import extract_quoted_message_id
 from whatsapp.models import (
     ConfirmationMode,
     ConfirmationResponse,
@@ -374,7 +375,7 @@ class ConfirmationManager:
             return None
 
         raw_msg_id = _extract_serialized(message.get("id"))
-        quoted_id = _extract_serialized(message.get("quotedMsgId"))
+        quoted_id = extract_quoted_message_id(message)
 
         raw_ts = message.get("timestamp", message.get("t"))
         responded_at = (
@@ -385,10 +386,22 @@ class ConfirmationManager:
 
         # Prefer the explicitly quoted confirmation message if present.
         candidates: list[PendingConfirmation] = []
-        if quoted_id and quoted_id in self._by_message_id:
-            cid = self._by_message_id[quoted_id]
-            if cid in self._by_id:
-                candidates.append(self._by_id[cid])
+        matched_quoted: PendingConfirmation | None = None
+        if quoted_id:
+            cid = self._by_message_id.get(quoted_id)
+            if cid is not None and cid in self._by_id:
+                matched_quoted = self._by_id[cid]
+            else:
+                quoted_stanza = _extract_stanza_id(quoted_id) or (
+                    quoted_id if "@" not in quoted_id else None
+                )
+                if quoted_stanza:
+                    for item in self._by_id.values():
+                        if _extract_stanza_id(item.message_id) == quoted_stanza:
+                            matched_quoted = item
+                            break
+        if matched_quoted is not None:
+            candidates.append(matched_quoted)
         else:
             # Otherwise match against the most recent pending confirmation first.
             candidates = list(reversed(self._by_id.values()))

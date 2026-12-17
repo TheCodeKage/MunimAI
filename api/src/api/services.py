@@ -26,6 +26,7 @@ from whatsapp import (
     ConfirmationResponse,
     ConfirmOption,
     SelfTextMessage,
+    SentMessage,
     StoredVoiceNote,
     WhatsAppClient,
     WhatsAppContact,
@@ -58,6 +59,11 @@ from api.messages import (
     render_settings_summary,
     render_tool_outcome,
     render_turn_result,
+    render_undo_completed,
+    render_undo_confirm_label,
+    render_undo_confirm_prompt,
+    render_undo_nothing_to_undo,
+    render_undo_usage_prompt,
     render_user_created,
     render_user_deleted,
     render_user_renamed,
@@ -66,7 +72,12 @@ from api.messages import (
 )
 from api.schemas.workflow import ConfirmationOptionDTO, PendingSessionDTO, TurnOutcomeDTO
 from api.stt_provider import build_dynamic_stt_prompt
-from api.tools import current_reminder_language, current_turn_language, execute_direct_intent
+from api.tools import (
+    current_reminder_language,
+    current_thread_id,
+    current_turn_language,
+    execute_direct_intent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +102,7 @@ _PHONE_CMD_RE = re.compile(r"^/(?:phone|editphone)\b(.*)$", re.IGNORECASE)
 _RENAME_CMD_RE = re.compile(r"^/rename\b(.*)$", re.IGNORECASE)
 _DELETE_USER_CMD_RE = re.compile(r"^/(?:delete|deluser|removeuser)\b(.*)$", re.IGNORECASE)
 _IMPORT_CONTACTS_CMD_RE = re.compile(r"^/importcontacts\b(.*)$", re.IGNORECASE)
+_UNDO_CMD_RE = re.compile(r"^/?undo$", re.IGNORECASE)
 
 
 @dataclass
@@ -104,7 +116,9 @@ class _PendingSession:
     quoted_message_id: str | None = None
     has_agent_interrupt: bool = False
     contact_suggestions: dict[str, WhatsAppContact] = field(default_factory=dict)
-    command_action: Literal["delete_user", "update_phone", "rename_user"] | None = None
+    command_action: Literal["delete_user", "update_phone", "rename_user", "undo_thread"] | None = (
+        None
+    )
     command_payload: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
@@ -226,6 +240,7 @@ class MunimOrchestrator:
     async def handle_whatsapp_voice_note(self, note: StoredVoiceNote) -> TurnOutcomeDTO | None:
         """Process an incoming WhatsApp self-chat voice note end-to-end."""
         thread_id = f"wa_{note.message_id}" if note.message_id else f"wa_{uuid4().hex[:12]}"
+        await self._record_thread_message(thread_id, note.message_id)
         logger.info(
             "Received WhatsApp voice note [thread=%s file=%s size=%d mime=%s]",
             thread_id,
@@ -278,6 +293,7 @@ class MunimOrchestrator:
             response.selected_option_id,
             response.source,
         )
+        await self._record_thread_message(thread_id, response.raw_message_id)
         session = self._pending_sessions.get(thread_id)
         quoted_id = session.quoted_message_id if session else response.raw_message_id
         fallback_lang = (
@@ -307,10 +323,22 @@ class MunimOrchestrator:
         self,
         message: SelfTextMessage,
     ) -> TurnOutcomeDTO | None:
-        """Process self-chat text messages not consumed by a confirmation (commands / phone input)."""
+        """Process self-chat text messages not consumed by a confirmation (undo / commands / phone input)."""
         text = message.text.strip()
         if not text:
             return None
+
+        # 0. Swipe-right 'undo' reply to cleanly revert a thread's transactions (with confirmation)
+        if _UNDO_CMD_RE.match(text):
+            undo_outcome = await self.request_undo_by_message(
+                quoted_message_id=message.quoted_message_id,
+                reply_message_id=message.message_id,
+            )
+            await self._dispatch_outcome_to_whatsapp(
+                undo_outcome,
+                quoted_message_id=message.message_id,
+            )
+            return undo_outcome
 
         # 1. Settings & customer management commands (/help, /users, /add, /phone, /rename, /delete, /lang, /reminderlang, /importcontacts)
         cmd_outcome = await self._try_handle_self_command(
@@ -330,6 +358,7 @@ class MunimOrchestrator:
             logger.debug("Ignoring self-chat text with no active phone prompt: %r", text)
             return None
 
+        await self._record_thread_message(thread_id, message.message_id)
         session = self._pending_sessions.get(thread_id)
         fallback_lang = (
             session.language
@@ -966,6 +995,188 @@ class MunimOrchestrator:
         )
 
     # ------------------------------------------------------------------
+    # Thread Undo workflow (swipe-right 'undo' / HTTP with confirmation)
+    # ------------------------------------------------------------------
+
+    async def request_undo_by_message(
+        self,
+        *,
+        quoted_message_id: str | None,
+        reply_message_id: str | None = None,
+    ) -> TurnOutcomeDTO:
+        """Resolve a quoted WhatsApp message to its thread and request undo confirmation."""
+        lang = self._current_command_language()
+        undo_thread_id = f"undo_{uuid4().hex[:10]}"
+
+        if not quoted_message_id or not quoted_message_id.strip():
+            return TurnOutcomeDTO(
+                thread_id=undo_thread_id,
+                status="error",
+                response_text=render_undo_usage_prompt(lang),
+                language=lang,
+            )
+
+        target_thread_id = await asyncio.to_thread(
+            self.db.resolve_thread_by_message_id,
+            quoted_message_id,
+        )
+        if not target_thread_id:
+            return TurnOutcomeDTO(
+                thread_id=undo_thread_id,
+                status="error",
+                response_text=render_undo_nothing_to_undo(lang),
+                language=lang,
+            )
+
+        return await self.request_undo_thread(
+            target_thread_id,
+            quoted_message_id=reply_message_id,
+            language=lang,
+        )
+
+    async def request_undo_thread(
+        self,
+        target_thread_id: str,
+        *,
+        quoted_message_id: str | None = None,
+        language: ResponseLanguage | None = None,
+    ) -> TurnOutcomeDTO:
+        """Prepare a confirmation prompt to cleanly undo all ledger transactions of ``target_thread_id``."""
+        lang = language or self._current_command_language()
+        undo_thread_id = f"undo_{uuid4().hex[:10]}"
+
+        txs = await asyncio.to_thread(self.db.get_transactions_for_thread, target_thread_id)
+        if not txs:
+            pending = self._pending_sessions.get(target_thread_id)
+            if pending is not None:
+                await self._close_agent_interrupt_if_needed(pending)
+                if self.whatsapp is not None and callable(
+                    getattr(self.whatsapp, "cancel_confirmations_for_thread", None)
+                ):
+                    self.whatsapp.cancel_confirmations_for_thread(target_thread_id)
+                self._clear_session(target_thread_id)
+                await asyncio.to_thread(self.db.delete_thread_messages, target_thread_id)
+                await self._delete_checkpoint_thread(target_thread_id)
+                return TurnOutcomeDTO(
+                    thread_id=undo_thread_id,
+                    status="cancelled",
+                    response_text=render_cancelled(lang),
+                    language=lang,
+                )
+            return TurnOutcomeDTO(
+                thread_id=undo_thread_id,
+                status="error",
+                response_text=render_undo_nothing_to_undo(lang),
+                language=lang,
+            )
+
+        options = [
+            ConfirmationOptionDTO(
+                id="confirm",
+                label=render_undo_confirm_label(lang),
+                cancels=False,
+            ),
+            ConfirmationOptionDTO(
+                id="cancel",
+                label=render_cancel_label(lang),
+                cancels=True,
+            ),
+        ]
+        self._pending_sessions[undo_thread_id] = _PendingSession(
+            thread_id=undo_thread_id,
+            kind="command_confirmation",
+            language=lang,
+            quoted_message_id=quoted_message_id,
+            command_action="undo_thread",
+            command_payload={"target_thread_id": target_thread_id},
+        )
+        return TurnOutcomeDTO(
+            thread_id=undo_thread_id,
+            status="needs_confirmation",
+            response_text=render_undo_confirm_prompt(
+                txs,
+                lang,
+                currency_symbol=self.settings.currency_symbol,
+            ),
+            language=lang,
+            options=options,
+            data={
+                "target_thread_id": target_thread_id,
+                "transactions": [tx.to_dict() for tx in txs],
+            },
+        )
+
+    async def _apply_undo_thread(
+        self,
+        *,
+        thread_id: str,
+        target_thread_id: str,
+        lang: ResponseLanguage,
+    ) -> TurnOutcomeDTO:
+        result = await asyncio.to_thread(
+            self.db.undo_thread,
+            target_thread_id,
+            delete_thread_messages=True,
+        )
+        if not result.reverted_transactions:
+            return TurnOutcomeDTO(
+                thread_id=thread_id,
+                status="error",
+                response_text=render_undo_nothing_to_undo(lang),
+                language=lang,
+            )
+        await self._delete_checkpoint_thread(target_thread_id)
+        return TurnOutcomeDTO(
+            thread_id=thread_id,
+            status="completed",
+            response_text=render_undo_completed(
+                result.reverted_transactions,
+                result.updated_users,
+                lang,
+                currency_symbol=self.settings.currency_symbol,
+            ),
+            language=lang,
+            data=result.to_dict(),
+        )
+
+    async def _delete_checkpoint_thread(self, thread_id: str) -> None:
+        checkpointer = getattr(self.runner.graph, "checkpointer", None)
+        delete_fn = getattr(checkpointer, "delete_thread", None)
+        if not callable(delete_fn):
+            return
+        try:
+            await asyncio.to_thread(delete_fn, thread_id)
+        except Exception as exc:  # noqa: BLE001 - best-effort checkpoint purge
+            logger.debug("Could not delete LangGraph checkpoint for thread %s: %s", thread_id, exc)
+
+    @staticmethod
+    def _is_trackable_thread(thread_id: str | None) -> bool:
+        if not thread_id:
+            return False
+        return not thread_id.startswith(("cmd_", "undo_"))
+
+    async def _record_thread_message(
+        self,
+        thread_id: str | None,
+        message_id: str | None,
+    ) -> None:
+        if not message_id or not self._is_trackable_thread(thread_id):
+            return
+        try:
+            await asyncio.to_thread(
+                self.db.register_thread_message,
+                thread_id=thread_id,
+                message_id=message_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - never break turn delivery on tracking error
+            logger.debug(
+                "Could not record thread message mapping [thread=%s msg=%s]: %s",
+                thread_id,
+                message_id,
+                exc,
+            )
+
+    # ------------------------------------------------------------------
     # Core turn entrypoints (shared by WhatsApp & HTTP routes)
     # ------------------------------------------------------------------
 
@@ -1046,6 +1257,7 @@ class MunimOrchestrator:
         )
         token = current_turn_language.set(lang)
         rem_token = current_reminder_language.set(self._resolve_reminder_language(lang))
+        tid_token = current_thread_id.set(resolved_thread)
         try:
             turn = await asyncio.to_thread(
                 self.runner.start_turn,
@@ -1055,6 +1267,7 @@ class MunimOrchestrator:
                 reference_datetime=reference_datetime,
             )
         finally:
+            current_thread_id.reset(tid_token)
             current_reminder_language.reset(rem_token)
             current_turn_language.reset(token)
 
@@ -1097,14 +1310,29 @@ class MunimOrchestrator:
                 intent=session.intent.value if session.intent else None,
             )
 
-        # 1.5 Self-chat command confirmations (/delete, /phone, /rename disambiguation)
+        # 1.5 Self-chat command confirmations (/delete, /phone, /rename disambiguation, undo)
         if session.kind == "command_confirmation":
+            self._clear_session(thread_id)
+            if session.command_action == "undo_thread":
+                target_tid = str(session.command_payload.get("target_thread_id", "")).strip()
+                if not target_tid:
+                    return TurnOutcomeDTO(
+                        thread_id=thread_id,
+                        status="error",
+                        response_text=render_undo_nothing_to_undo(lang),
+                        language=lang,
+                    )
+                return await self._apply_undo_thread(
+                    thread_id=thread_id,
+                    target_thread_id=target_tid,
+                    lang=lang,
+                )
+
             resolved_uid = (
                 option_id.removeprefix("user:")
                 if option_id.startswith("user:")
                 else selected_user_id
             )
-            self._clear_session(thread_id)
             if not resolved_uid:
                 return TurnOutcomeDTO(
                     thread_id=thread_id,
@@ -1200,6 +1428,7 @@ class MunimOrchestrator:
 
         token = current_turn_language.set(lang)
         rem_token = current_reminder_language.set(self._resolve_reminder_language(lang))
+        tid_token = current_thread_id.set(thread_id)
         try:
             final_turn = await asyncio.to_thread(
                 self.runner.resume_turn,
@@ -1207,6 +1436,7 @@ class MunimOrchestrator:
                 decision=decision,
             )
         finally:
+            current_thread_id.reset(tid_token)
             current_reminder_language.reset(rem_token)
             current_turn_language.reset(token)
 
@@ -1605,6 +1835,7 @@ class MunimOrchestrator:
         # Execute the original deferred intent directly on the newly created user
         token = current_turn_language.set(lang)
         rem_token = current_reminder_language.set(self._resolve_reminder_language(lang))
+        tid_token = current_thread_id.set(thread_id)
         try:
             tool_data = await asyncio.to_thread(
                 execute_direct_intent,
@@ -1629,6 +1860,7 @@ class MunimOrchestrator:
                 data={"created_user": user.to_dict()},
             )
         finally:
+            current_thread_id.reset(tid_token)
             current_reminder_language.reset(rem_token)
             current_turn_language.reset(token)
 
@@ -1724,12 +1956,13 @@ class MunimOrchestrator:
                 for opt in outcome.options
             ]
             try:
-                await self.whatsapp.request_confirmation(
+                pending = await self.whatsapp.request_confirmation(
                     prompt=outcome.response_text,
                     options=wa_options,
                     thread_id=outcome.thread_id,
                     quoted_message_id=quoted_message_id,
                 )
+                await self._record_thread_message(outcome.thread_id, pending.message_id)
             except Exception:
                 logger.exception(
                     "Failed sending WhatsApp confirmation [thread=%s stage=whatsapp]",
@@ -1737,23 +1970,26 @@ class MunimOrchestrator:
                 )
             return
 
-        await self._safe_send_to_self(
+        sent = await self._safe_send_to_self(
             outcome.response_text,
             quoted_message_id=quoted_message_id,
         )
+        if sent is not None:
+            await self._record_thread_message(outcome.thread_id, sent.message_id)
 
     async def _safe_send_to_self(
         self,
         text: str,
         *,
         quoted_message_id: str | None = None,
-    ) -> None:
+    ) -> SentMessage | None:
         if self.whatsapp is None or not self.whatsapp.is_running:
-            return
+            return None
         try:
-            await self.whatsapp.send_to_self(text, quoted_message_id=quoted_message_id)
+            return await self.whatsapp.send_to_self(text, quoted_message_id=quoted_message_id)
         except Exception:
             logger.exception("Failed sending WhatsApp self-chat message [stage=whatsapp]")
+            return None
 
 
 def is_audio_path_allowed(path: Path) -> bool:

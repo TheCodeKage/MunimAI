@@ -132,12 +132,14 @@ class FakeWhatsAppClient:
         **_: Any,
     ) -> PendingConfirmation:
         opts = tuple(options or ())
+        msg_id = f"true_self@c.us_POLL{len(self.confirmations_sent) + 1}"
         self.confirmations_sent.append(
             {
                 "prompt": prompt,
                 "options": opts,
                 "thread_id": thread_id,
                 "quoted_message_id": quoted_message_id,
+                "message_id": msg_id,
             }
         )
         return PendingConfirmation(
@@ -148,7 +150,11 @@ class FakeWhatsAppClient:
             mode="poll",
             created_at=0.0,
             thread_id=thread_id,
+            message_id=msg_id,
         )
+
+    def cancel_confirmations_for_thread(self, thread_id: str) -> int:
+        return sum(1 for item in self.confirmations_sent if item.get("thread_id") == thread_id)
 
     async def list_contacts(self) -> list[WhatsAppContact]:
         return list(self.contacts)

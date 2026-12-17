@@ -96,6 +96,10 @@ def render_cancel_label(lang: ResponseLanguage) -> str:
     return "Cancel" if lang == ResponseLanguage.EN else "Cancel karein"
 
 
+def render_undo_confirm_label(lang: ResponseLanguage) -> str:
+    return "Yes, Undo" if lang == ResponseLanguage.EN else "Haan, Undo karein"
+
+
 def render_add_user_option_label(proposed_name: str, lang: ResponseLanguage) -> str:
     if lang == ResponseLanguage.EN:
         return f"Add new customer '{proposed_name}'"
@@ -171,7 +175,8 @@ def render_help_menu(lang: ResponseLanguage) -> str:
             "- /delete <name> — Delete a customer with confirmation (fuzzy match)\n"
             "- /importcontacts [query] — Import saved WhatsApp contacts\n"
             "- /lang <auto|en|hinglish> — Set your reply language\n"
-            "- /reminderlang <auto|en|hinglish> — Set outgoing customer reminder language"
+            "- /reminderlang <auto|en|hinglish> — Set outgoing customer reminder language\n"
+            "- Reply 'undo' to any transaction message — Revert that thread's balance & ledger entry (with confirmation)"
         )
     return (
         "MunimAI Commands:\n"
@@ -184,7 +189,8 @@ def render_help_menu(lang: ResponseLanguage) -> str:
         "- /delete <naam> — Customer delete karein confirmation ke saath (fuzzy match)\n"
         "- /importcontacts [query] — Saved WhatsApp contacts import karein\n"
         "- /lang <auto|en|hinglish> — Apna reply language set karein\n"
-        "- /reminderlang <auto|en|hinglish> — Customers ke reminder ka language set karein"
+        "- /reminderlang <auto|en|hinglish> — Customers ke reminder ka language set karein\n"
+        "- Kisi bhi transaction message par swipe-reply karke 'undo' likhein — Us thread ka balance aur entry hata dein (confirmation ke saath)"
     )
 
 
@@ -333,6 +339,102 @@ def render_import_contacts_summary(
         f"WhatsApp contacts import complete: {imported_count} naye add hue, "
         f"{skipped_existing} pehle se the, {skipped_no_phone} skip hue (bina phone)."
     )
+
+
+def render_undo_usage_prompt(lang: ResponseLanguage) -> str:
+    if lang == ResponseLanguage.EN:
+        return (
+            "To undo a transaction, swipe right (reply directly) on any message from that thread "
+            "and send 'undo'."
+        )
+    return (
+        "Kisi transaction ko undo karne ke liye us thread ke kisi bhi message par swipe-reply "
+        "karke 'undo' bhejein."
+    )
+
+
+def render_undo_nothing_to_undo(lang: ResponseLanguage) -> str:
+    if lang == ResponseLanguage.EN:
+        return "No undoable transaction or balance update was found for that message."
+    return "Is message ke liye koi undo karne layak transaction ya balance update nahi mila."
+
+
+def _format_undo_tx_summary(
+    tx: Any,
+    lang: ResponseLanguage,
+    currency_symbol: str,
+) -> str:
+    delta = float(tx.amount_delta)
+    amt = format_amount(abs(delta), currency_symbol)
+    reason_part = f" ({tx.reason})" if getattr(tx, "reason", None) else ""
+    name = getattr(tx, "user_name", None) or getattr(tx, "user_id", "Customer")
+    if delta > 0:
+        if lang == ResponseLanguage.EN:
+            return f"{amt} loan added to {name}{reason_part}"
+        return f"{name} ke khate mein add kiya gaya {amt} udhaar{reason_part}"
+    if lang == ResponseLanguage.EN:
+        return f"{amt} payment recorded from {name}{reason_part}"
+    return f"{name} ke khate se jama kiya gaya {amt}{reason_part}"
+
+
+def render_undo_confirm_prompt(
+    transactions: Sequence[Any],
+    lang: ResponseLanguage,
+    *,
+    currency_symbol: str = "₹",
+) -> str:
+    if len(transactions) == 1:
+        summary = _format_undo_tx_summary(transactions[0], lang, currency_symbol)
+        if lang == ResponseLanguage.EN:
+            return (
+                f"Confirm undo: Permanently remove {summary} and revert the balance?"
+            )
+        return (
+            f"Undo confirm karein: Kya {summary} ko hamesha ke liye hata dein "
+            "aur balance wapas pehle jaisa kar dein?"
+        )
+
+    lines = [
+        (
+            f"Confirm undo: Permanently remove these {len(transactions)} transactions and revert balances?"
+            if lang == ResponseLanguage.EN
+            else f"Undo confirm karein: Kya in {len(transactions)} transactions ko hamesha ke liye hata dein aur balance wapas kar dein?"
+        )
+    ]
+    for tx in transactions:
+        lines.append(f"- {_format_undo_tx_summary(tx, lang, currency_symbol)}")
+    return "\n".join(lines)
+
+
+def render_undo_completed(
+    reverted_transactions: Sequence[Any],
+    updated_users: Sequence[Any],
+    lang: ResponseLanguage,
+    *,
+    currency_symbol: str = "₹",
+) -> str:
+    if len(reverted_transactions) == 1 and len(updated_users) == 1:
+        summary = _format_undo_tx_summary(reverted_transactions[0], lang, currency_symbol)
+        user = updated_users[0]
+        bal_str = _format_balance_status(float(user.balance), lang, currency_symbol)
+        if lang == ResponseLanguage.EN:
+            return f"Undone: Removed {summary}. {user.name}'s balance is now {bal_str}."
+        return f"Undo ho gaya: {summary} hata diya gaya hai. {user.name} ka balance ab {bal_str} hai."
+
+    lines = [
+        (
+            f"Undone: Removed {len(reverted_transactions)} transaction(s)."
+            if lang == ResponseLanguage.EN
+            else f"Undo ho gaya: {len(reverted_transactions)} transaction(s) hata diye gaye hain."
+        )
+    ]
+    for user in updated_users:
+        bal_str = _format_balance_status(float(user.balance), lang, currency_symbol)
+        if lang == ResponseLanguage.EN:
+            lines.append(f"- {user.name}: {bal_str}")
+        else:
+            lines.append(f"- {user.name}: {bal_str}")
+    return "\n".join(lines)
 
 
 def render_command_usage(command: str, lang: ResponseLanguage) -> str:
