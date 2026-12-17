@@ -488,3 +488,260 @@ async def test_client_extracts_quoted_message_id_variants_for_swipe_reply(tmp_pa
         "true_777888999@lid_ORIG2_out",
         "STANZA_ORIG3",
     ]
+
+
+@pytest.mark.asyncio
+async def test_client_clears_stale_session_and_relogs_in_after_phone_logout(
+    tmp_path: Path,
+) -> None:
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    runtime_cache = token_dir / ".runtime-cache"
+    (session_dir / "Default" / "IndexedDB").mkdir(parents=True)
+    (session_dir / "Default" / "IndexedDB" / "stale.ldb").write_bytes(b"stale-session")
+    runtime_cache.mkdir(parents=True)
+    (runtime_cache / "wppconnect-wa.js").write_text("// cached", encoding="utf-8")
+
+    created_configs: list[WhatsAppConfig] = []
+    created_clients: list[_FakeWPPClient] = []
+
+    class _LoggedOutOnceClient(_FakeWPPClient):
+        async def connect(self) -> _LoggedOutOnceClient:
+            if len(created_clients) == 1:
+                raise Exception("Phone not connected self.isLogged=False inChat=False")
+            # Session directory must already have been cleared before relogin attempt
+            assert not session_dir.exists()
+            return await super().connect()
+
+    def _factory(cfg: WhatsAppConfig) -> _FakeWPPClient:
+        created_configs.append(cfg)
+        client = _LoggedOutOnceClient()
+        created_clients.append(client)
+        return client
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            log_qr=False,
+            webhook_url=None,
+        ),
+        client_factory=_factory,
+    )
+
+    async with wa:
+        assert len(created_clients) == 2
+        assert created_clients[0].closed is True
+        assert created_configs[0].log_qr is False
+        assert created_configs[1].log_qr is True
+        assert wa.is_running is True
+        # Sibling runtime cache must remain untouched
+        assert (runtime_cache / "wppconnect-wa.js").is_file()
+
+
+@pytest.mark.asyncio
+async def test_client_handles_phone_logout_then_post_sync_race(tmp_path: Path) -> None:
+    class SessionNotReadyError(Exception):
+        pass
+
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    session_dir.mkdir(parents=True)
+    (session_dir / "stale.txt").write_text("old", encoding="utf-8")
+
+    attempts = 0
+
+    class _LogoutThenPostSyncClient(_FakeWPPClient):
+        async def connect(self) -> _LogoutThenPostSyncClient:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise Exception("Phone not connected self.isLogged=False inChat=False")
+            if attempts == 2:
+                # Fresh QR scan saved new session files before hitting post-sync race
+                assert not (session_dir / "stale.txt").exists()
+                session_dir.mkdir(parents=True, exist_ok=True)
+                (session_dir / "fresh.txt").write_text("new", encoding="utf-8")
+                raise SessionNotReadyError("Start the session before changing its connection state")
+            # Post-sync retry MUST preserve newly saved session files
+            assert (session_dir / "fresh.txt").is_file()
+            return await super().connect()
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            webhook_url=None,
+        ),
+        client_factory=lambda _cfg: _LogoutThenPostSyncClient(),
+    )
+
+    async with wa:
+        assert attempts == 3
+        assert wa.is_running is True
+
+
+@pytest.mark.asyncio
+async def test_client_relogs_in_on_login_phase_bridge_navigation_error(tmp_path: Path) -> None:
+    class BridgeError(Exception):
+        pass
+
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    session_dir.mkdir(parents=True)
+    (session_dir / "stale.dat").write_bytes(b"old")
+
+    attempts = 0
+
+    class _NavFailClient(_FakeWPPClient):
+        async def connect(self) -> _NavFailClient:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise BridgeError("Browser operation failed: HostLayer.isInsideChat.0")
+            assert not session_dir.exists()
+            return await super().connect()
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            webhook_url=None,
+        ),
+        client_factory=lambda _cfg: _NavFailClient(),
+    )
+
+    async with wa:
+        assert attempts == 2
+        assert wa.is_running is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exc_factory",),
+    [
+        (lambda: type("ProfileInUseError", (Exception,), {})("Session profile is already owned"),),
+        (lambda: Exception("Page Closed"),),
+        (lambda: Exception("Phone not connected self.isLogged=True inChat=False"),),
+    ],
+)
+async def test_client_does_not_clear_session_on_non_logout_errors(
+    tmp_path: Path,
+    exc_factory: Callable[[], Exception],
+) -> None:
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    session_dir.mkdir(parents=True)
+    marker = session_dir / "keep_me.txt"
+    marker.write_text("valid", encoding="utf-8")
+
+    attempts = 0
+
+    class _FailingClient(_FakeWPPClient):
+        async def connect(self) -> _FailingClient:
+            nonlocal attempts
+            attempts += 1
+            raise exc_factory()
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            webhook_url=None,
+        ),
+        client_factory=lambda _cfg: _FailingClient(),
+    )
+
+    with pytest.raises(Exception):
+        await wa.start()
+
+    assert attempts == 1
+    assert marker.is_file()
+    assert wa.is_running is False
+    assert wa._client is None
+
+
+@pytest.mark.asyncio
+async def test_client_bounds_relogin_retry_and_raises_if_second_attempt_fails(
+    tmp_path: Path,
+) -> None:
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    session_dir.mkdir(parents=True)
+
+    attempts = 0
+
+    class _AlwaysLoggedOutClient(_FakeWPPClient):
+        async def connect(self) -> _AlwaysLoggedOutClient:
+            nonlocal attempts
+            attempts += 1
+            raise Exception("Phone not connected self.isLogged=False inChat=False")
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            webhook_url=None,
+        ),
+        client_factory=lambda _cfg: _AlwaysLoggedOutClient(),
+    )
+
+    with pytest.raises(Exception, match="Phone not connected"):
+        await wa.start()
+
+    assert attempts == 2
+    assert wa.is_running is False
+    assert wa._client is None
+
+
+@pytest.mark.asyncio
+async def test_client_clear_session_dir_falls_back_to_in_place_storage_wipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+    from whatsapp import client as wa_client_mod
+
+    token_dir = tmp_path / "whatsapp_tokens"
+    session_dir = token_dir / "munim-ai"
+    idb_dir = session_dir / "Default" / "IndexedDB"
+    ls_dir = session_dir / "Default" / "Local Storage"
+    locked_file = session_dir / "CrashpadMetrics-active.pma"
+    idb_dir.mkdir(parents=True)
+    ls_dir.mkdir(parents=True)
+    (idb_dir / "wa.ldb").write_bytes(b"old-idb")
+    (ls_dir / "wa.ldb").write_bytes(b"old-ls")
+    locked_file.write_bytes(b"locked")
+
+    real_rmtree = shutil.rmtree
+
+    def _flaky_rmtree(path: Path | str, *args: Any, **kwargs: Any) -> None:
+        if Path(path).resolve() == session_dir.resolve():
+            raise PermissionError("WinError 32: Crashpad file locked")
+        real_rmtree(path, *args, **kwargs)
+
+    async def _no_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(wa_client_mod.shutil, "rmtree", _flaky_rmtree)
+    monkeypatch.setattr(wa_client_mod.asyncio, "sleep", _no_sleep)
+
+    wa = WhatsAppClient(
+        WhatsAppConfig(
+            audio_dir=tmp_path / "audio",
+            token_dir=token_dir,
+            session_name="munim-ai",
+            webhook_url=None,
+        ),
+    )
+
+    await wa._clear_session_dir()
+
+    assert not idb_dir.exists()
+    assert not ls_dir.exists()
+    assert locked_file.is_file()

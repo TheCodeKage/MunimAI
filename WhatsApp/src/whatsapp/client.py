@@ -13,9 +13,11 @@ import asyncio
 import inspect
 import logging
 import re
+import shutil
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from pathlib import Path
 from typing import Any, Self
 
 from whatsapp.config import WhatsAppConfig
@@ -87,6 +89,76 @@ async def _maybe_await(value: Any) -> Any:
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _is_post_sync_session_not_ready(exc: Exception) -> bool:
+    """Return True for the WPP_Whatsapp 2.4.0 post-QR-sync lifecycle race."""
+    return type(exc).__name__ == "SessionNotReadyError" and "Start the session" in str(exc)
+
+
+def _is_logged_out_startup_error(exc: Exception, client: Any = None) -> bool:
+    """Return True if *exc* indicates a stale/logged-out WhatsApp session during startup.
+
+    When a user logs out of WhatsApp Web from their phone, ``WPP_Whatsapp`` can open the
+    cached Chrome profile, briefly treat it as authenticated, and then abort once WhatsApp
+    Web reloads back to the QR screen (typically raising
+    ``Exception("Phone not connected self.isLogged=False inChat=False")`` or a login-phase
+    navigation/bridge error).
+    """
+    exc_name = type(exc).__name__
+    if exc_name in {
+        "ProfileInUseError",
+        "RuntimeCompatibilityError",
+        "WhatsAppConfigError",
+        "ImportError",
+        "ValueError",
+        "TypeError",
+    }:
+        return False
+    if _is_post_sync_session_not_ready(exc):
+        return False
+
+    msg_lower = str(exc).strip().lower()
+    if "page closed" in msg_lower or "auto close called" in msg_lower:
+        return False
+
+    if "phone not connected" in msg_lower and "islogged=true" not in msg_lower:
+        return True
+
+    if msg_lower in {
+        "not logged",
+        "failed to read the qrcode",
+        "unknow error",
+        "unknown error",
+    }:
+        return True
+
+    if exc_name == "SessionNotReadyError" and "login" in msg_lower:
+        return True
+
+    failure = getattr(client, "_failure", None) if client is not None else None
+    failure_phase = getattr(failure, "phase", None)
+    if exc_name == "BridgeError" and (
+        failure_phase == "login"
+        or any(
+            op in msg_lower
+            for op in (
+                "hostlayer.isinsidechat",
+                "hostlayer.isauthenticated",
+                "hostlayer.scrapeimg",
+                "hostlayer._afterpage",
+            )
+        )
+    ):
+        return True
+
+    if (
+        "execution context was destroyed" in msg_lower
+        or "most likely because of a navigation" in msg_lower
+    ) and failure_phase in {None, "login", "runtime_start"}:
+        return True
+
+    return False
 
 
 def normalize_recipient(recipient: str) -> str:
@@ -285,30 +357,7 @@ class WhatsAppClient:
             self._client = self._client_factory(self.config)
             self._owns_client = True
 
-        connect_fn = getattr(self._client, "connect", None)
-        if callable(connect_fn):
-            try:
-                await _maybe_await(connect_fn())
-            except Exception as exc:
-                # WPP_Whatsapp 2.4.0 can hit a 30s isMainReady timeout during initial QR
-                # device sync, raising SessionNotReadyError even though login succeeded and
-                # was saved to token_dir. Retry once with a fresh client.
-                if (
-                    self._owns_client
-                    and type(exc).__name__ == "SessionNotReadyError"
-                    and "Start the session" in str(exc)
-                ):
-                    logger.warning(
-                        "Initial WPP_Whatsapp login hit a post-sync lifecycle race (%s); "
-                        "reconnecting with saved session...",
-                        exc,
-                    )
-                    self._client = self._client_factory(self.config)
-                    retry_connect = getattr(self._client, "connect", None)
-                    if callable(retry_connect):
-                        await _maybe_await(retry_connect())
-                else:
-                    raise
+        await self._connect_with_recovery()
 
         await self.refresh_self_ids()
         self._register_event_listeners(self._client)
@@ -320,6 +369,121 @@ class WhatsAppClient:
             self._self_chat_id,
             sorted(self._self_ids),
         )
+
+    async def _connect_with_recovery(self) -> None:
+        """Connect WPP_Whatsapp, recovering from phone logouts and post-sync races."""
+        relogin_attempted = False
+        post_sync_retried = False
+
+        while True:
+            connect_fn = getattr(self._client, "connect", None)
+            if not callable(connect_fn):
+                return
+            try:
+                await _maybe_await(connect_fn())
+                return
+            except Exception as exc:
+                if not self._owns_client:
+                    raise
+
+                # WPP_Whatsapp 2.4.0 can hit a 30s isMainReady timeout during initial QR
+                # device sync, raising SessionNotReadyError even though login succeeded and
+                # was saved to token_dir. Retry once with a fresh client keeping the session.
+                if _is_post_sync_session_not_ready(exc) and not post_sync_retried:
+                    post_sync_retried = True
+                    logger.warning(
+                        "Initial WPP_Whatsapp login hit a post-sync lifecycle race (%s); "
+                        "reconnecting with saved session...",
+                        exc,
+                    )
+                    await self._close_client_quietly(self._client)
+                    self._client = self._client_factory(self.config)
+                    continue
+
+                # Logging out via phone leaves stale credentials in token_dir; WhatsApp Web
+                # briefly reports authenticated, then reloads to QR and aborts waitForLogin_().
+                # Clear the stale session profile and restart once so the user can scan to relogin.
+                if _is_logged_out_startup_error(exc, self._client) and not relogin_attempted:
+                    relogin_attempted = True
+                    logger.warning(
+                        "WhatsApp session '%s' appears logged out or disconnected (%s); "
+                        "clearing stale session data and restarting to allow QR relogin...",
+                        self.config.session_name,
+                        exc,
+                    )
+                    await self._close_client_quietly(self._client)
+                    self._client = None
+                    await self._clear_session_dir()
+                    relogin_config = (
+                        self.config
+                        if self.config.log_qr
+                        else self.config.with_overrides(log_qr=True)
+                    )
+                    self._client = self._client_factory(relogin_config)
+                    continue
+
+                await self._close_client_quietly(self._client)
+                self._client = None
+                raise
+
+    async def _close_client_quietly(self, client: Any) -> None:
+        if client is None:
+            return
+        close_fn = getattr(client, "close", None) or getattr(client, "close_async", None)
+        if callable(close_fn):
+            try:
+                await _maybe_await(close_fn())
+            except Exception:  # noqa: BLE001 - best-effort cleanup after failed connect
+                logger.debug("Ignoring error while closing failed WPP_Whatsapp client", exc_info=True)
+
+    async def _clear_session_dir(self) -> None:
+        """Remove stale session profile data in ``token_dir / session_name`` for clean relogin."""
+        token_root = self.config.token_dir.resolve()
+        session_dir = (token_root / self.config.session_name).resolve()
+        if session_dir == token_root or token_root not in session_dir.parents:
+            logger.warning("Refusing to clear unexpected session directory: %s", session_dir)
+            return
+        if not session_dir.exists():
+            return
+
+        last_error: OSError | None = None
+        for attempt in range(5):
+            try:
+                await asyncio.to_thread(shutil.rmtree, session_dir)
+                logger.info("Cleared stale WhatsApp session directory: %s", session_dir)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                last_error = exc
+                await asyncio.sleep(0.25 * (attempt + 1))
+
+        logger.warning(
+            "Could not remove full session directory %s (%s); clearing browser auth storage in place",
+            session_dir,
+            last_error,
+        )
+
+        def _clear_browser_storage() -> None:
+            storage_targets: tuple[Path, ...] = (
+                session_dir / "Default" / "IndexedDB",
+                session_dir / "Default" / "Local Storage",
+                session_dir / "Default" / "Session Storage",
+                session_dir / "Default" / "Service Worker",
+                session_dir / "Default" / "Storage",
+                session_dir / "Default" / "Cookies",
+                session_dir / "Default" / "Network",
+            )
+            for target in storage_targets:
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists():
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+        await asyncio.to_thread(_clear_browser_storage)
 
     async def stop(self) -> None:
         """Unsubscribe listeners, cancel pending confirmation waiters, and close owned client."""
